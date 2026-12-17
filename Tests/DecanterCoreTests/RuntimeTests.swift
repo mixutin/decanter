@@ -581,4 +581,192 @@ final class RuntimeTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: paths.downloadsRoot.appendingPathComponent(archive.lastPathComponent).path))
     }
+
+    // MARK: - Hardened extraction (hand-built ustar archives)
+
+    private struct TarEntry {
+        enum Kind: UInt8 { case file = 0x30, symlink = 0x32, directory = 0x35 }
+        var name: String
+        var kind: Kind
+        var contents: Data = Data()
+        var linkName: String = ""
+        var mode: Int = 0o644
+    }
+
+    /// A minimal POSIX ustar archive: 512-byte headers, data padded to 512, two zero blocks.
+    /// Built by hand so names such as "../evil" can be stored verbatim on any host.
+    private func makeTar(_ entries: [TarEntry]) -> Data {
+        func field(_ value: String, _ length: Int) -> [UInt8] {
+            var bytes = Array(value.utf8.prefix(length))
+            bytes += [UInt8](repeating: 0, count: length - bytes.count)
+            return bytes
+        }
+        func octal(_ value: Int, _ length: Int) -> [UInt8] {
+            let digits = String(value, radix: 8)
+            let padded = String(repeating: "0", count: max(0, length - 1 - digits.count)) + digits
+            return Array(padded.utf8) + [0]
+        }
+        var archive = Data()
+        for entry in entries {
+            var header: [UInt8] = []
+            header += field(entry.name, 100)
+            header += octal(entry.mode, 8)
+            header += octal(0, 8)            // uid
+            header += octal(0, 8)            // gid
+            header += octal(entry.kind == .file ? entry.contents.count : 0, 12)
+            header += octal(1_700_000_000, 12)
+            header += [UInt8](repeating: 0x20, count: 8) // checksum placeholder
+            header += [entry.kind.rawValue]
+            header += field(entry.linkName, 100)
+            header += Array("ustar".utf8) + [0]
+            header += Array("00".utf8)
+            header += field("user", 32)
+            header += field("group", 32)
+            header += octal(0, 8)
+            header += octal(0, 8)
+            header += field("", 155)
+            header += [UInt8](repeating: 0, count: 512 - header.count)
+            let sum = header.reduce(0) { $0 + Int($1) }
+            let checksum = Array(String(format: "%06o", sum).utf8) + [0, 0x20]
+            header.replaceSubrange(148..<156, with: checksum)
+            archive.append(contentsOf: header)
+            if entry.kind == .file {
+                archive.append(entry.contents)
+                let remainder = entry.contents.count % 512
+                if remainder != 0 {
+                    archive.append(contentsOf: [UInt8](repeating: 0, count: 512 - remainder))
+                }
+            }
+        }
+        archive.append(contentsOf: [UInt8](repeating: 0, count: 1024))
+        return archive
+    }
+
+    private func wineEntries(top: String = "Wine Test.app") -> [TarEntry] {
+        return [
+            TarEntry(name: "\(top)/", kind: .directory, mode: 0o755),
+            TarEntry(name: "\(top)/bin/", kind: .directory, mode: 0o755),
+            TarEntry(name: "\(top)/bin/wine", kind: .file,
+                     contents: Data("#!/bin/sh\necho wine-10.0\n".utf8), mode: 0o755),
+        ]
+    }
+
+    /// Installs `entries` as a verified local release; returns the thrown error, if any.
+    private func installArchive(_ entries: [TarEntry], id: String) async throws -> (DecanterPaths, Error?) {
+        let archive = tempRoot.appendingPathComponent("\(id)-osx64.tar")
+        try makeTar(entries).write(to: archive)
+        let paths = makePaths()
+        let release = RuntimeRelease(id: id, name: id, version: "1.0", channel: "stable",
+                                     downloadURL: archive, sizeBytes: nil,
+                                     sha256: try SHA256.hex(ofFileAt: archive))
+        do {
+            _ = try await RuntimeInstaller(paths: paths).install(release)
+            return (paths, nil)
+        } catch {
+            return (paths, error)
+        }
+    }
+
+    private func assertInvalidFileAndCleanedUp(_ result: (DecanterPaths, Error?),
+                                               file: StaticString = #filePath, line: UInt = #line) throws {
+        let (paths, error) = result
+        guard let decanterError = error as? DecanterError, case .invalidFile = decanterError else {
+            return XCTFail("expected .invalidFile, got \(String(describing: error))", file: file, line: line)
+        }
+        // No staging folder or half-installed runtime is left behind; the download is removed.
+        let entries = try FileManager.default.contentsOfDirectory(atPath: paths.runtimesRoot.path)
+        XCTAssertEqual(entries, [], file: file, line: line)
+        let downloads = try FileManager.default.contentsOfDirectory(atPath: paths.downloadsRoot.path)
+        XCTAssertEqual(downloads, [], file: file, line: line)
+    }
+
+    func testHandBuiltArchiveInstalls() async throws {
+        var entries = wineEntries()
+        // Links that stay inside the runtime are fine (Wine builds use them for dylibs).
+        entries.append(TarEntry(name: "Wine Test.app/lib/", kind: .directory, mode: 0o755))
+        entries.append(TarEntry(name: "Wine Test.app/lib/libwine.1.0.dylib", kind: .file,
+                                contents: Data("lib".utf8)))
+        entries.append(TarEntry(name: "Wine Test.app/lib/libwine.dylib", kind: .symlink,
+                                linkName: "libwine.1.0.dylib"))
+        entries.append(TarEntry(name: "Wine Test.app/bin/wine-link", kind: .symlink, linkName: "../bin/wine"))
+        let (paths, error) = try await installArchive(entries, id: "wine-stable-96.0")
+        XCTAssertNil(error)
+        let entriesAfter = try FileManager.default.contentsOfDirectory(atPath: paths.runtimesRoot.path)
+        XCTAssertEqual(entriesAfter, ["wine-stable-96.0"])
+    }
+
+    func testArchiveWithDotDotEntryIsRejected() async throws {
+        var entries = wineEntries()
+        entries.append(TarEntry(name: "../evil", kind: .file, contents: Data("pwned".utf8)))
+        let result = try await installArchive(entries, id: "wine-stable-95.0")
+        try assertInvalidFileAndCleanedUp(result)
+        // Nothing was written next to the runtimes folder.
+        let (paths, _) = result
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: paths.runtimesRoot.deletingLastPathComponent().appendingPathComponent("evil").path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: paths.runtimesRoot.appendingPathComponent("evil").path))
+    }
+
+    func testArchiveWithNestedDotDotEntryIsRejected() async throws {
+        var entries = wineEntries()
+        entries.append(TarEntry(name: "Wine Test.app/../../evil", kind: .file, contents: Data("x".utf8)))
+        try assertInvalidFileAndCleanedUp(try await installArchive(entries, id: "wine-stable-94.0"))
+    }
+
+    func testArchiveWithEscapingSymlinkIsRejected() async throws {
+        var entries = wineEntries()
+        entries.append(TarEntry(name: "Wine Test.app/link", kind: .symlink, linkName: "../../outside"))
+        try assertInvalidFileAndCleanedUp(try await installArchive(entries, id: "wine-stable-93.0"))
+    }
+
+    func testArchiveWithAbsoluteSymlinkIsRejected() async throws {
+        var entries = wineEntries()
+        entries.append(TarEntry(name: "Wine Test.app/home", kind: .symlink, linkName: "/Users"))
+        try assertInvalidFileAndCleanedUp(try await installArchive(entries, id: "wine-stable-92.0"))
+    }
+
+    func testIsSafeArchiveEntry() {
+        XCTAssertTrue(RuntimeInstaller.isSafeArchiveEntry("Wine Stable.app/Contents/Resources/wine/bin/wine"))
+        XCTAssertTrue(RuntimeInstaller.isSafeArchiveEntry("./wine/bin/wine"))
+        XCTAssertTrue(RuntimeInstaller.isSafeArchiveEntry("wine/..foo/bar..")) // not a ".." component
+        XCTAssertFalse(RuntimeInstaller.isSafeArchiveEntry("../evil"))
+        XCTAssertFalse(RuntimeInstaller.isSafeArchiveEntry("a/../../evil"))
+        XCTAssertFalse(RuntimeInstaller.isSafeArchiveEntry("a/.."))
+        XCTAssertFalse(RuntimeInstaller.isSafeArchiveEntry("/etc/passwd"))
+        XCTAssertFalse(RuntimeInstaller.isSafeArchiveEntry("..\\evil"))
+    }
+
+    func testSymlinkStaysInside() throws {
+        let root = tempRoot.appendingPathComponent("tree", isDirectory: true)
+        let sub = root.appendingPathComponent("a/b", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        let base = root.standardizedFileURL.resolvingSymlinksInPath()
+        let link = base.appendingPathComponent("a/b/link")
+        XCTAssertTrue(RuntimeInstaller.symlinkStaysInside(link: link, target: "../x", root: base))
+        XCTAssertTrue(RuntimeInstaller.symlinkStaysInside(link: link, target: "../../a", root: base))
+        XCTAssertFalse(RuntimeInstaller.symlinkStaysInside(link: link, target: "../../../x", root: base))
+        XCTAssertFalse(RuntimeInstaller.symlinkStaysInside(link: link, target: "/etc", root: base))
+        XCTAssertFalse(RuntimeInstaller.symlinkStaysInside(link: link, target: "", root: base))
+        // A chain: inner link to an outside folder, outer link to the inner one.
+        let outside = tempRoot.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: base.appendingPathComponent("a/escape").path,
+                                                   withDestinationPath: outside.path)
+        XCTAssertFalse(RuntimeInstaller.symlinkStaysInside(link: link, target: "../escape", root: base))
+        // Prefix strings are not enough: "tree-other" is not inside "tree".
+        XCTAssertFalse(RuntimeInstaller.isInside(base.path + "-other/x", root: base.path))
+    }
+
+    func testCatalogSkipsNonHTTPSAssets() throws {
+        let json = """
+        [{"tag_name":"v1","draft":false,"assets":[
+          {"name":"wine-stable-10.0-osx64.tar.xz","browser_download_url":"http://example.com/wine-stable-10.0-osx64.tar.xz","size":1},
+          {"name":"wine-devel-10.1-osx64.tar.xz","browser_download_url":"https://example.com/wine-devel-10.1-osx64.tar.xz","size":1}
+        ]}]
+        """
+        let releases = try RuntimeCatalog.parseGitHubReleases(Data(json.utf8))
+        XCTAssertEqual(releases.map { $0.id }, ["wine-devel-10.1"])
+        XCTAssertTrue(releases.allSatisfy { $0.downloadURL.scheme == "https" })
+    }
 }

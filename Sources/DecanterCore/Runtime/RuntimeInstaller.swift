@@ -79,7 +79,9 @@ public struct RuntimeInstaller: Sendable {
 
         #if os(macOS)
         // Builds downloaded from the internet carry com.apple.quarantine; Gatekeeper would
-        // otherwise refuse to load the unsigned Wine libraries. Failure is not fatal.
+        // otherwise refuse to load the unsigned Wine libraries. Done only here: for the
+        // installed runtime directory, after the download was verified and the extracted tree
+        // passed `validateExtractedTree`. Failure is not fatal.
         _ = try? await RuntimeInstaller.runTool(URL(fileURLWithPath: "/usr/bin/xattr"),
                                                 ["-dr", "com.apple.quarantine", destination.path])
         #endif
@@ -177,13 +179,121 @@ public struct RuntimeInstaller: Sendable {
         try data.write(to: directory.appendingPathComponent("runtime.json"), options: .atomic)
     }
 
+    /// Lists the archive, refuses unsafe entry names, extracts it into `directory` and then
+    /// checks the extracted tree (`validateExtractedTree`). Throws `.invalidFile` for an unsafe
+    /// archive; the caller deletes `directory` on any error.
     static func extract(archive: URL, into directory: URL) async throws {
         let command = tarCommand()
-        let arguments = command.arguments + ["-xf", archive.path, "-C", directory.path]
+
+        // 1. List first: no absolute paths, no ".." components.
+        // GNU tar strips leading "/" and "../" from names even when listing; -P makes it print
+        // them verbatim so they can be refused here. (bsdtar on macOS lists names verbatim.)
+        var listArguments = command.arguments + ["-tf", archive.path]
+        #if !os(macOS)
+        listArguments.insert("-P", at: command.arguments.count)
+        #endif
+        let listing = try await runTool(command.executable, listArguments, separateStderr: true)
+        if listing.status != 0 {
+            throw DecanterError.processFailed(command: "tar -tf \(archive.lastPathComponent)",
+                                              status: listing.status, output: listing.output)
+        }
+        let entries = listing.output.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        if let bad = entries.first(where: { !isSafeArchiveEntry($0) }) {
+            throw DecanterError.invalidFile(
+                "The archive contains an unsafe path (“\(bad)”); it was not extracted.")
+        }
+
+        // 2. Extract. Never restore the archive's owner (GNU tar would as root); bsdtar on
+        //    macOS does not restore ownership for a normal user anyway.
+        var arguments = command.arguments + ["-xf", archive.path, "-C", directory.path]
+        #if !os(macOS)
+        arguments.insert("--no-same-owner", at: command.arguments.count)
+        #endif
         let result = try await runTool(command.executable, arguments)
         if result.status != 0 {
             throw DecanterError.processFailed(command: "tar -xf \(archive.lastPathComponent)",
                                               status: result.status, output: result.output)
+        }
+
+        // 3. Nothing extracted may point outside the extraction folder.
+        try validateExtractedTree(directory)
+    }
+
+    /// A tar member name is safe when it is relative and has no ".." component.
+    static func isSafeArchiveEntry(_ name: String) -> Bool {
+        if name.isEmpty { return true }
+        if name.hasPrefix("/") || name.hasPrefix("\\") { return false }
+        if name.contains("\0") { return false }
+        let components = name.split(omittingEmptySubsequences: true, whereSeparator: { $0 == "/" || $0 == "\\" })
+        return !components.contains("..")
+    }
+
+    /// Walks the extracted tree without following symlinks. Throws `.invalidFile` when a
+    /// symlink resolves to a location outside `root` (absolute or via ".."), or when an entry
+    /// is something other than a file, directory or symlink. Clears setuid/setgid bits.
+    static func validateExtractedTree(_ root: URL) throws {
+        let fm = FileManager.default
+        let base = root.standardizedFileURL.resolvingSymlinksInPath()
+        var stack: [URL] = [base]
+        while let directory = stack.popLast() {
+            let names: [String]
+            do {
+                names = try fm.contentsOfDirectory(atPath: directory.path)
+            } catch {
+                throw DecanterError.invalidFile("Cannot read the extracted runtime: \(error.localizedDescription)")
+            }
+            for name in names {
+                let item = directory.appendingPathComponent(name)
+                // attributesOfItem uses lstat: symlinks are reported as symlinks, not followed.
+                let attributes = try fm.attributesOfItem(atPath: item.path)
+                let type = attributes[.type] as? FileAttributeType
+                switch type {
+                case .typeDirectory?:
+                    stack.append(item)
+                    try clearSpecialModeBits(item, attributes: attributes)
+                case .typeRegular?:
+                    try clearSpecialModeBits(item, attributes: attributes)
+                case .typeSymbolicLink?:
+                    let target = try fm.destinationOfSymbolicLink(atPath: item.path)
+                    guard symlinkStaysInside(link: item, target: target, root: base) else {
+                        throw DecanterError.invalidFile(
+                            "The archive contains a link that points outside the runtime "
+                            + "(“\(name)” → “\(target)”); it was not installed.")
+                    }
+                default:
+                    throw DecanterError.invalidFile(
+                        "The archive contains an unexpected special file (“\(name)”); it was not installed.")
+                }
+            }
+        }
+    }
+
+    /// True when the symlink at `link` with contents `target` resolves inside `root`
+    /// (component-wise compare of fully resolved paths; `root` must already be resolved).
+    static func symlinkStaysInside(link: URL, target: String, root: URL) -> Bool {
+        if target.isEmpty || target.hasPrefix("/") { return false }
+        let lexical = link.deletingLastPathComponent().appendingPathComponent(target).standardizedFileURL
+        // Lexical check first (catches dangling "../../x"), then the resolved one (catches
+        // chains through other links).
+        guard isInside(lexical.path, root: root.path) else { return false }
+        let resolved = lexical.resolvingSymlinksInPath().standardizedFileURL
+        return isInside(resolved.path, root: root.path)
+    }
+
+    static func isInside(_ path: String, root: String) -> Bool {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+        let rootParts = root.split(separator: "/", omittingEmptySubsequences: true)
+        if parts.contains("..") { return false }
+        guard parts.count >= rootParts.count else { return false }
+        return Array(parts.prefix(rootParts.count)) == rootParts
+    }
+
+    private static func clearSpecialModeBits(_ url: URL, attributes: [FileAttributeKey: Any]) throws {
+        guard let mode = (attributes[.posixPermissions] as? NSNumber)?.uint16Value else { return }
+        let special: UInt16 = 0o6000 // setuid | setgid
+        if mode & special != 0 {
+            try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: mode & ~special)],
+                                                  ofItemAtPath: url.path)
         }
     }
 
@@ -203,43 +313,77 @@ public struct RuntimeInstaller: Sendable {
 
     /// Runs a tool to completion without blocking a thread; stdout+stderr are captured
     /// through a temporary file (no pipe-buffer deadlocks).
-    static func runTool(_ executable: URL, _ arguments: [String]) async throws -> (status: Int32, output: String) {
-        let fm = FileManager.default
-        let logURL = fm.temporaryDirectory.appendingPathComponent("decanter-tool-\(UUID().uuidString).log")
-        guard fm.createFile(atPath: logURL.path, contents: nil) else {
-            throw DecanterError.unsupported("Cannot create a temporary file in \(fm.temporaryDirectory.path).")
-        }
-        defer { try? fm.removeItem(at: logURL) }
-        let logHandle = try FileHandle(forWritingTo: logURL)
-
+    /// With `separateStderr`, `output` holds stdout only (stderr is discarded), e.g. for
+    /// parsing `tar -tf` without warnings mixed in.
+    static func runTool(_ executable: URL, _ arguments: [String],
+                        separateStderr: Bool = false) async throws -> (status: Int32, output: String) {
+        // Output goes through a pipe, never a file in the temporary folder: sandboxed bottles can
+        // write there, and could swap such a file for a link (the unsandboxed tool would then
+        // write through it) or replace the archive listing before it is checked.
+        let pipe = Pipe()
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
-        process.standardOutput = logHandle
-        process.standardError = logHandle
+        process.standardOutput = pipe
+        process.standardError = separateStderr ? FileHandle.nullDevice : pipe
         process.standardInput = FileHandle.nullDevice
+        let readHandle = pipe.fileHandleForReading
+        let collected = ToolOutput()
 
-        let status: Int32
-        do {
-            status = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
-                process.terminationHandler = { finished in
-                    continuation.resume(returning: finished.terminationStatus)
-                }
-                do {
-                    try process.run()
-                } catch {
-                    process.terminationHandler = nil
-                    continuation.resume(throwing: error)
-                }
+        let status: Int32 = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
+            let exited = DispatchSemaphore(value: 0)
+            let drained = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in exited.signal() }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume(throwing: error)
+                return
             }
-        } catch {
-            try? logHandle.close()
-            throw error
+            DispatchQueue.global(qos: .utility).async {
+                while true {
+                    let chunk = readHandle.availableData
+                    if chunk.isEmpty { break }
+                    collected.append(chunk)
+                }
+                drained.signal()
+            }
+            DispatchQueue.global(qos: .utility).async {
+                exited.wait()
+                drained.wait()
+                continuation.resume(returning: process.terminationStatus)
+            }
         }
-        try? logHandle.close()
-
-        let data = (try? Data(contentsOf: logURL)) ?? Data()
-        let output = String(decoding: data, as: UTF8.self)
-        return (status: status, output: output)
+        guard !collected.overflowed else {
+            throw DecanterError.invalidFile("\(executable.lastPathComponent) printed more output than Decanter accepts")
+        }
+        return (status: status, output: String(decoding: collected.data, as: UTF8.self))
     }
 }
+
+/// Output of a helper tool (tar, xattr), complete — an archive listing must never be cut — but
+/// bounded so a hostile archive cannot exhaust memory.
+final class ToolOutput: @unchecked Sendable {
+    static let limit = 256 << 20
+    private let lock = NSLock()
+    private var buffer = Data()
+    private(set) var overflowed = false
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        if buffer.count + chunk.count > ToolOutput.limit {
+            overflowed = true
+        } else {
+            buffer.append(chunk)
+        }
+    }
+
+    var data: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return buffer
+    }
+}
+

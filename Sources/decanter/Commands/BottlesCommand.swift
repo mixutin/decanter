@@ -10,7 +10,8 @@ enum BottlesCommand {
             try args.validate(maxPositionals: 1)
             try list(context: context)
         case "create", "new":
-            try args.validate(flags: ["no-init"], options: ["runtime", "windows", "arch", "graphics"],
+            try args.validate(flags: ["no-init", "no-network", "yes"],
+                              options: ["runtime", "windows", "arch", "graphics", "isolation"],
                               maxPositionals: 2)
             try await create(args, context: context)
         case "delete", "rm", "remove":
@@ -21,14 +22,19 @@ enum BottlesCommand {
             try args.validate(maxPositionals: 2)
             let name = try args.require(1, "bottle name")
             try info(name: name, context: context)
+        case "verify", "check":
+            try args.validate(maxPositionals: 2)
+            let name = try args.require(1, "bottle name")
+            try verify(name: name, context: context)
         case "set":
-            try args.validate()
+            try args.validate(flags: ["yes"])
             let name = try args.require(1, "bottle name")
             let assignments = args.rest(from: 2)
             if assignments.isEmpty {
                 throw UsageError("missing key=value settings")
             }
-            try await applyAssignments(name: name, assignments: assignments, context: context)
+            try await applyAssignments(name: name, assignments: assignments, yes: args.flag("yes"),
+                                       context: context)
         case "rename", "mv":
             try args.validate(maxPositionals: 3)
             let name = try args.require(1, "bottle name")
@@ -41,7 +47,10 @@ enum BottlesCommand {
             let name = try args.require(1, "bottle name")
             let newName = try args.require(2, "new name")
             let bottle = try context.store.bottle(named: name)
+            // Stop the bottle first: running programs could change the prefix while it is copied.
+            try? await context.launcher.killAll(in: bottle)
             let copy = try context.store.duplicate(bottle, as: newName)
+            try context.launcher.sealIfNeeded(copy)
             print("Duplicated “\(bottle.name)” as “\(copy.name)” at \(copy.url.path)")
         default:
             throw UsageError("unknown bottles subcommand '\(sub)'")
@@ -64,10 +73,12 @@ enum BottlesCommand {
                 b.settings.arch.rawValue,
                 b.settings.graphics.rawValue,
                 String(b.programs.count),
+                b.settings.isolation.rawValue,
                 b.isInitialized ? "ready" : "not initialized",
             ]
         }
-        printTable(headers: ["name", "runtime", "windows", "arch", "graphics", "pinned", "state"], rows: rows)
+        printTable(headers: ["name", "runtime", "windows", "arch", "graphics", "pinned", "isolation", "state"],
+                   rows: rows)
     }
 
     // MARK: - create
@@ -83,6 +94,25 @@ enum BottlesCommand {
         }
         if let value = args.option("graphics") {
             settings.graphics = try parseGraphics(value)
+        }
+        if let value = args.option("isolation") {
+            settings.isolation = try IsolationCLI.parseIsolation(value)
+        }
+        if args.flag("no-network") {
+            settings.networkAccess = false
+        }
+        switch settings.isolation {
+        case .open:
+            guard try IsolationCLI.confirmOpen(bottleName: name, yes: args.flag("yes")) else {
+                print("Cancelled.")
+                return
+            }
+        case .sealed:
+            IsolationCLI.printWarning(IsolationCLI.sealedWarning)
+        case .sandboxed:
+            if let note = IsolationCLI.protectionNote(for: .sandboxed) {
+                IsolationCLI.printWarning("warning: \(note).")
+            }
         }
         var runtimeID: String?
         if let value = args.option("runtime"), !value.isEmpty, value != "default" {
@@ -114,6 +144,10 @@ enum BottlesCommand {
             throw error
         }
         print("Bottle “\(bottle.name)” is ready.")
+        if let problems = IsolationCLI.audit(bottle), !problems.isEmpty, bottle.settings.isolation != .open {
+            IsolationCLI.printWarning("warning: the new prefix is not fully sealed:")
+            for problem in problems { printErr("  - \(problem)") }
+        }
     }
 
     // MARK: - delete
@@ -161,6 +195,8 @@ enum BottlesCommand {
         print("Prefix:        \(bottle.prefixURL.path)")
         print("C: drive:      \(bottle.driveC.path)")
         print("")
+        printSecurity(bottle)
+        print("")
         print("Settings:")
         print("  windows      \(s.windowsVersion.rawValue) (\(s.windowsVersion.displayName))")
         print("  arch         \(s.arch.rawValue)")
@@ -195,9 +231,124 @@ enum BottlesCommand {
         }
     }
 
+    /// The "Security" block of `bottles info`.
+    static func printSecurity(_ bottle: Bottle) {
+        let s = bottle.settings
+        print("Security:")
+        print("  Isolation:      \(IsolationCLI.describe(s.isolation))")
+        if let note = IsolationCLI.protectionNote(for: s.isolation) {
+            print("                  \(note)")
+        }
+        print("  Network:        \(networkText(s))")
+        print("  Clipboard:      \(clipboardText(s))")
+        if s.sharedFolders.isEmpty {
+            print("  Shared folders: none")
+        } else {
+            print("  Shared folders: (read-only)")
+            for folder in s.sharedFolders {
+                let missing = FileManager.default.fileExists(atPath: folder) ? "" : " (missing)"
+                print("    \(folder)\(missing)")
+            }
+        }
+        if s.isolation == .open {
+            print("  Prefix seal:    not applied (open bottles keep drive Z: and links to your Mac folders)")
+        } else if let problems = IsolationCLI.audit(bottle) {
+            if problems.isEmpty {
+                print("  Prefix seal:    OK (no drives or folder links lead outside the bottle)")
+            } else {
+                print("  Prefix seal:    \(problems.count) problem(s); they are fixed before the next launch:")
+                for problem in problems { print("    - \(problem)") }
+            }
+        } else {
+            print("  Prefix seal:    prefix not set up yet")
+        }
+    }
+
+    static func clipboardText(_ s: BottleSettings) -> String {
+        if s.clipboardAccess { return "on" }
+        return s.isolation == .sandboxed ? "off" : "off (not enforced: only sandboxed bottles can block the clipboard)"
+    }
+
+    static func networkText(_ s: BottleSettings) -> String {
+        if s.networkAccess { return "on" }
+        return s.isolation == .sandboxed ? "off" : "off (not enforced: only sandboxed bottles can block the network)"
+    }
+
+    // MARK: - verify
+
+    /// `bottles verify <name>`: prints the isolation audit; exit status 1 when anything is wrong.
+    static func verify(name: String, context: CLIContext) throws {
+        let bottle = try context.store.bottle(named: name)
+        let s = bottle.settings
+        var problems: [String] = []
+        var prefixNeedsSealing = false
+
+        print("Bottle:          \(bottle.name)")
+        print("Isolation:       \(IsolationCLI.describe(s.isolation))")
+        print("Network:         \(networkText(s))")
+        print("Clipboard:       \(clipboardText(s))")
+        print("sandbox-exec:    \(SandboxProfile.isSupported ? "available (/usr/bin/sandbox-exec)" : "not available")")
+
+        switch s.isolation {
+        case .open:
+            problems.append("isolation is open: programs in this bottle can read and change your Mac's files")
+        case .sealed:
+            problems.append("isolation is sealed: programs are not run inside the macOS sandbox")
+        case .sandboxed:
+            if !SandboxProfile.isSupported {
+                problems.append("the macOS sandbox (/usr/bin/sandbox-exec) is not available on this system")
+            }
+        }
+
+        if let audit = IsolationCLI.audit(bottle) {
+            if s.isolation == .open {
+                print("Prefix seal:     not applied (open bottle)")
+            } else if audit.isEmpty {
+                print("Prefix seal:     OK")
+            } else {
+                print("Prefix seal:     \(audit.count) problem(s)")
+                problems.append(contentsOf: audit)
+                prefixNeedsSealing = true
+            }
+        } else {
+            print("Prefix seal:     prefix not set up yet (it is sealed when it is created)")
+        }
+        if s.isolation == .sandboxed && SandboxProfile.isSupported,
+           let runtime = try? context.launcher.runtime(for: bottle) {
+            let profileURL = context.launcher.sandboxProfileURL(for: bottle)
+            let current = SandboxProfile.make(bottle: bottle, runtime: runtime,
+                                              home: context.launcher.homeDirectory)
+            if let saved = try? String(contentsOf: profileURL, encoding: .utf8) {
+                print("Sandbox profile: \(saved == current ? "up to date" : "differs from the current one (it is rewritten before every launch)") (\(profileURL.path))")
+            } else {
+                print("Sandbox profile: not written yet (it is written before every launch)")
+            }
+        }
+        if bottle.settings.isolation != .open {
+            let shortcuts = ShortcutBuilder.shortcuts(forBottleID: bottle.id)
+            if !shortcuts.isEmpty {
+                print("Mac shortcuts:   \(shortcuts.count) in ~/Applications/Decanter (they start Wine the same way as Decanter at the time they were made)")
+            }
+        }
+
+        print("")
+        if problems.isEmpty {
+            print("No problems found.")
+            return
+        }
+        print("Problems:")
+        for problem in problems { print("  - \(problem)") }
+        if prefixNeedsSealing {
+            print("")
+            print("Prefix problems are fixed automatically before the next program starts in this bottle.")
+        }
+        throw ExitCode(1)
+    }
+
     // MARK: - set
 
-    static func applyAssignments(name: String, assignments: [String], context: CLIContext) async throws {
+    static func applyAssignments(name: String, assignments: [String], yes: Bool,
+                                 context: CLIContext) async throws {
         var bottle = try context.store.bottle(named: name)
         let originalSettings = bottle.settings
         for assignment in assignments {
@@ -252,6 +403,27 @@ enum BottlesCommand {
                 bottle.settings.dxvkAsync = try parseBool(value, key: rawKey)
             case "debug":
                 bottle.settings.wineDebug = value
+            case "isolation":
+                bottle.settings.isolation = try IsolationCLI.parseIsolation(value)
+            case "clipboard":
+                bottle.settings.clipboardAccess = try parseBool(value, key: rawKey)
+            case "network":
+                bottle.settings.networkAccess = try parseBool(value, key: rawKey)
+            case "share+":
+                let path = try IsolationCLI.validatedSharePath(value, yes: yes, dataRoot: context.paths.root)
+                if !bottle.settings.sharedFolders.contains(where: { IsolationCLI.samePath($0, path) }) {
+                    bottle.settings.sharedFolders.append(path)
+                }
+            case "share-":
+                guard !value.isEmpty else {
+                    throw UsageError("share- expects a path")
+                }
+                let before = bottle.settings.sharedFolders.count
+                let target = value.hasPrefix("/") ? value : CLIHelpers.absoluteHostPath(value)
+                bottle.settings.sharedFolders.removeAll { IsolationCLI.samePath($0, target) || $0 == value }
+                if bottle.settings.sharedFolders.count == before {
+                    throw CLIError("“\(value)” is not shared with “\(bottle.name)”")
+                }
             case "runtime":
                 if value.isEmpty || value == "default" {
                     bottle.runtimeID = nil
@@ -266,10 +438,52 @@ enum BottlesCommand {
             }
         }
 
+        let newIsolation = bottle.settings.isolation
+        if newIsolation != originalSettings.isolation {
+            switch newIsolation {
+            case .open:
+                guard try IsolationCLI.confirmOpen(bottleName: bottle.name, yes: yes) else {
+                    print("Cancelled; nothing was changed.")
+                    return
+                }
+            case .sealed:
+                IsolationCLI.printWarning(IsolationCLI.sealedWarning)
+            case .sandboxed:
+                if let note = IsolationCLI.protectionNote(for: .sandboxed) {
+                    IsolationCLI.printWarning("warning: \(note).")
+                }
+            }
+        }
+
         try context.store.save(bottle)
         print("Updated bottle “\(bottle.name)”")
+        if bottle.settings.isolation != originalSettings.isolation {
+            // A Mac shortcut keeps the isolation it was made with: remove the bottle's shortcuts.
+            for app in ShortcutBuilder.removeShortcuts(forBottleID: bottle.id) {
+                print("Removed the Mac shortcut \(app.path) (it was made for the old isolation level; create it again with `decanter shortcut`).")
+            }
+        }
 
         let newSettings = bottle.settings
+        if newSettings.isolation != originalSettings.isolation
+            || newSettings.networkAccess != originalSettings.networkAccess
+            || newSettings.clipboardAccess != originalSettings.clipboardAccess
+            || newSettings.sharedFolders != originalSettings.sharedFolders {
+            print("Security settings apply to programs started from now on; restart running ones (`decanter kill \(bottle.name)`).")
+        }
+        if newSettings.isolation != originalSettings.isolation && bottle.isInitialized {
+            if newSettings.isolation == .open {
+                for change in try IsolationCLI.restoreOpenAccess(bottle) { print("  \(change)") }
+            } else {
+                let changes = try context.launcher.sealIfNeeded(bottle)
+                if changes.isEmpty {
+                    print("The prefix is sealed.")
+                } else {
+                    print("Sealed the prefix:")
+                    for change in changes { print("  \(change)") }
+                }
+            }
+        }
         if bottle.isInitialized && newSettings.arch != originalSettings.arch {
             printErr("warning: the architecture of an existing Wine prefix cannot change; the new arch applies only to a fresh bottle.")
         }

@@ -107,8 +107,18 @@ struct ContentView: View {
         if pending.isQuarantined {
             text += "This file was downloaded from the internet. "
         }
-        text += "Windows programs run with your Mac user’s permissions, and Wine is not a security sandbox. "
-        text += "Only run software from sources you trust."
+        let level = model.bottle(id: pending.bottleID)?.settings.isolation ?? .sandboxed
+        switch level {
+        case .sandboxed:
+            text += "The bottle is sandboxed: the program can change files only inside the bottle and can’t read your personal files. "
+            text += "No sandbox is perfect, so only run software from sources you trust."
+        case .sealed:
+            text += "The bottle is sealed but not sandboxed by macOS, so a malicious program could still reach your files. "
+            text += "Only run software from sources you trust."
+        case .open:
+            text += "The bottle is OPEN: this program can read, change and delete your Mac’s files. "
+            text += "Only run software you fully trust."
+        }
         return text
     }
 }

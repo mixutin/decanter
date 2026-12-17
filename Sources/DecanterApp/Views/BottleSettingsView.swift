@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import DecanterCore
 
@@ -31,11 +32,15 @@ struct BottleSettingsView: View {
     @State private var environmentRows: [KeyValueRow] = []
     @State private var overrideRows: [KeyValueRow] = []
     @State private var loaded = false
-    @State private var confirmIsolation = false
+    @State private var confirmOpen = false
+    @State private var isolationCheck: AppModel.IsolationCheck?
+    @State private var checkingIsolation = false
 
     var body: some View {
         VStack(spacing: 0) {
             Form {
+                securitySection
+
                 Section("Wine") {
                     Picker("Runtime", selection: $runtimeID) {
                         Text(defaultRuntimeLabel).tag(String?.none)
@@ -112,8 +117,6 @@ struct BottleSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-
-                isolationSection
             }
             .formStyle(.grouped)
 
@@ -121,7 +124,7 @@ struct BottleSettingsView: View {
 
             HStack {
                 if hasChanges {
-                    Text("Unsaved changes")
+                    Text(isolationChanged ? "Unsaved changes. Saving stops programs running in this bottle." : "Unsaved changes")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -142,45 +145,186 @@ struct BottleSettingsView: View {
                 loaded = true
             }
         }
-        .confirmationDialog("Isolate “\(bottle.name)” from your Mac files?",
-                            isPresented: $confirmIsolation,
-                            titleVisibility: .visible) {
-            Button("Isolate") { model.setIsolated(true, for: bottle) }
+        .alert("Turn off all protection for “\(bottle.name)”?", isPresented: $confirmOpen) {
+            Button("Make Open", role: .destructive) { settings.isolation = .open }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Drive Z: (your whole Mac disk) is removed and the Windows Desktop, Documents and Downloads folders stop pointing at your Mac’s folders. Programs running in the bottle are stopped first.")
+            Text("Programs in an open bottle can read, change and delete your Mac’s files and install things that start with your Mac. Choose this only for software you fully trust. The change takes effect when you save; running programs are stopped.")
+        }
+    }
+
+    // MARK: Security
+
+    /// Selecting `.open` asks first; the other levels apply directly (on Save).
+    private var isolationBinding: Binding<IsolationLevel> {
+        Binding(
+            get: { settings.isolation },
+            set: { newValue in
+                if newValue == .open && settings.isolation != .open {
+                    confirmOpen = true
+                } else {
+                    settings.isolation = newValue
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var securitySection: some View {
+        Section {
+            IsolationLevelPicker(selection: isolationBinding)
+
+            if settings.isolation == .sandboxed && !SandboxProfile.isSupported {
+                Label("The macOS sandbox is not available on this Mac, so programs run sealed only.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+
+            Toggle("Allow network access", isOn: $settings.networkAccess)
+                .disabled(settings.isolation != .sandboxed)
+                .help(settings.isolation == .sandboxed
+                      ? "When off, programs in this bottle can’t connect to the internet or your local network."
+                      : "Network access can only be blocked for sandboxed bottles.")
+
+            Toggle("Allow clipboard access", isOn: $settings.clipboardAccess)
+                .disabled(settings.isolation != .sandboxed)
+                .help(settings.isolation == .sandboxed
+                      ? "When off, programs in this bottle can’t read what you copy in other apps (for example passwords), and copy and paste with Mac apps stops working."
+                      : "Clipboard access can only be blocked for sandboxed bottles.")
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Shared folders (read-only)")
+                    Spacer()
+                    Button {
+                        addSharedFolders()
+                    } label: {
+                        Label("Add…", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderless)
+                }
+                if settings.sharedFolders.isEmpty {
+                    Text("None. Programs can’t read files from your Mac outside this bottle.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(settings.sharedFolders, id: \.self) { folder in
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text(folder)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(folder)
+                            if !FileManager.default.fileExists(atPath: folder) {
+                                Text("missing")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                            Spacer()
+                            Button {
+                                settings.sharedFolders.removeAll { $0 == folder }
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Stop sharing")
+                        }
+                    }
+                }
+                Text("Sandboxed programs may read these folders but never change them. They don’t appear as Windows drives; copy files into the bottle to open them there.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .disabled(settings.isolation != .sandboxed)
+
+            HStack(alignment: .firstTextBaseline) {
+                Button(checkingIsolation ? "Checking…" : "Check Isolation") { runIsolationCheck() }
+                    .disabled(checkingIsolation)
+                if let check = isolationCheck {
+                    let problems = check.problems
+                    let summary: String = problems.isEmpty
+                        ? "No problems found"
+                        : "\(problems.count) problem\(problems.count == 1 ? "" : "s") found"
+                    Label(summary,
+                          systemImage: problems.isEmpty ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(problems.isEmpty ? Color.green : Color.orange)
+                }
+            }
+            if let check = isolationCheck {
+                isolationCheckDetails(check)
+            }
+        } header: {
+            Text("Security")
+        } footer: {
+            Text("Wine on its own does not protect your Mac. Decanter removes the bottle’s links to your files and runs it in the macOS sandbox. For analysing known malware, use a virtual machine instead.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
     @ViewBuilder
-    private var isolationSection: some View {
-        Section {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: model.isIsolated(bottle) ? "lock.shield.fill" : "lock.open")
-                    .font(.title2)
-                    .foregroundStyle(model.isIsolated(bottle) ? Color.green : Color.secondary)
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(model.isIsolated(bottle) ? "Isolated from your Mac files" : "Can see your Mac files")
-                        .font(.headline)
-                    Text("By default Wine shows your whole Mac disk as drive Z: and links the Windows Desktop, Documents and Downloads folders to yours. Isolating removes these, so a misbehaving program can’t reach your files through normal Windows paths. Wine is not a full security sandbox: only run software you trust.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                if model.isIsolated(bottle) {
-                    Button("Restore Access") { model.setIsolated(false, for: bottle) }
-                        .disabled(model.bottleActivity[bottle.id] != nil)
-                } else {
-                    Button("Isolate…") { confirmIsolation = true }
-                        .disabled(!bottle.isInitialized || model.bottleActivity[bottle.id] != nil)
-                        .help(bottle.isInitialized ? "" : "Set up the bottle first.")
-                }
+    private func isolationCheckDetails(_ check: AppModel.IsolationCheck) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Isolation: \(check.level.displayName)")
+            Text("macOS sandbox: \(check.sandboxAvailable ? "available" : "not available")")
+            if check.level == .open {
+                Text("Prefix: not sealed (open bottles keep drive Z: and links to your folders)")
+            } else if let prefixProblems = check.prefixProblems {
+                Text(prefixProblems.isEmpty
+                     ? "Prefix: sealed (no drives or folder links lead outside the bottle)"
+                     : "Prefix: not fully sealed; Decanter fixes this before the next program starts")
+            } else {
+                Text("Prefix: not set up yet")
             }
-            .padding(.vertical, 4)
-        } header: {
-            Text("Safety")
+            ForEach(Array(check.problems.enumerated()), id: \.offset) { _, problem in
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let current = model.bottle(id: bottle.id), current.settings.isolation != settings.isolation {
+                Text("This check is for the saved settings. Save to apply your changes.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.callout)
+        .textSelection(.enabled)
+    }
+
+    private func addSharedFolders() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        for path in SharedFolderPicker.chooseFolders() {
+            switch SharedFolderPolicy.verdict(for: path, home: home, dataRoot: model.paths.root) {
+            case .refused(let reason):
+                model.show(title: "Can’t share “\(path)”", message: reason + " Choose a more specific folder.")
+                continue
+            case .needsConfirmation(let reason):
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Share “\(path)” with this bottle?"
+                alert.informativeText = reason + " Programs in the bottle could read and upload everything in it."
+                alert.addButton(withTitle: "Cancel")
+                alert.addButton(withTitle: "Share Anyway")
+                guard alert.runModal() == .alertSecondButtonReturn else { continue }
+            case .allowed:
+                break
+            }
+            if !settings.sharedFolders.contains(path) {
+                settings.sharedFolders.append(path)
+            }
+        }
+    }
+
+    private func runIsolationCheck() {
+        let current = model.bottle(id: bottle.id) ?? bottle
+        checkingIsolation = true
+        Task {
+            let check = await model.checkIsolation(current)
+            isolationCheck = check
+            checkingIsolation = false
         }
     }
 
@@ -212,6 +356,11 @@ struct BottleSettingsView: View {
         result.environment = KeyValueRow.dictionary(from: environmentRows)
         result.dllOverrides = KeyValueRow.dictionary(from: overrideRows)
         return result
+    }
+
+    private var isolationChanged: Bool {
+        guard let current = model.bottle(id: bottle.id) else { return false }
+        return current.isInitialized && settings.isolation != current.settings.isolation
     }
 
     private var hasChanges: Bool {

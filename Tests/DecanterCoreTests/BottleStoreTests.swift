@@ -143,4 +143,44 @@ final class BottleStoreTests: XCTestCase {
         XCTAssertEqual(try store.list().count, 0)
         XCTAssertThrowsError(try store.delete(bottle))
     }
+
+    func testIsolationDefaultsAndRoundTrip() throws {
+        let bottle = try store.create(name: "Safe")
+        XCTAssertEqual(bottle.settings.isolation, .sandboxed)
+        XCTAssertTrue(bottle.settings.networkAccess)
+        XCTAssertEqual(bottle.settings.sharedFolders, [])
+
+        var changed = bottle
+        changed.settings.isolation = .sealed
+        changed.settings.networkAccess = false
+        changed.settings.sharedFolders = ["/Users/alice/Games"]
+        try store.save(changed)
+        // bottle.json stays in the bottle folder, outside the prefix (the sandbox's writable area).
+        XCTAssertEqual(changed.configURL.deletingLastPathComponent(), bottle.url)
+        XCTAssertFalse(SafePath.isInside(changed.configURL, root: changed.prefixURL))
+        let loaded = try store.bottle(named: "Safe")
+        XCTAssertEqual(loaded.settings.isolation, .sealed)
+        XCTAssertFalse(loaded.settings.networkAccess)
+        XCTAssertEqual(loaded.settings.sharedFolders, ["/Users/alice/Games"])
+    }
+
+    func testOldBottleJSONDecodesAsSandboxed() throws {
+        let json = #"{"id": "6F9619FF-8B86-D011-B42D-00C04FC964FF", "name": "Old", "settings": {"windowsVersion": "win7"}}"#
+        let bottle = try BottleStore.makeDecoder().decode(Bottle.self, from: Data(json.utf8))
+        XCTAssertEqual(bottle.settings.isolation, .sandboxed)
+        XCTAssertTrue(bottle.settings.networkAccess)
+        XCTAssertEqual(bottle.settings.sharedFolders, [])
+
+        let unknown = #"{"isolation": "something-new"}"#
+        let settings = try JSONDecoder().decode(BottleSettings.self, from: Data(unknown.utf8))
+        XCTAssertEqual(settings.isolation, .sandboxed)
+    }
+
+    func testIsolationLevelTexts() {
+        for level in IsolationLevel.allCases {
+            XCTAssertFalse(level.displayName.isEmpty)
+            XCTAssertFalse(level.summary.isEmpty)
+        }
+        XCTAssertEqual(IsolationLevel(rawValue: "sandboxed"), .sandboxed)
+    }
 }

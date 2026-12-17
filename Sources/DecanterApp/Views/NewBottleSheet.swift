@@ -11,6 +11,9 @@ struct NewBottleSheet: View {
     @State private var windowsVersion: WindowsVersion = .win10
     @State private var graphics: GraphicsBackend = .wined3d
     @State private var recipeID: String?
+    @State private var isolation: IsolationLevel = .sandboxed
+    @State private var networkAccess = true
+    @State private var confirmOpen = false
     @State private var started = false
 
     var body: some View {
@@ -75,6 +78,21 @@ struct NewBottleSheet: View {
                         }
                     }
                 }
+
+                Section("Security") {
+                    Picker("Isolation", selection: $isolation) {
+                        ForEach(IsolationLevel.allCases, id: \.self) { level in
+                            Label(level.displayName, systemImage: level.symbolName).tag(level)
+                        }
+                    }
+                    Text(isolation.summary)
+                        .font(.callout)
+                        .foregroundStyle(isolation == .open ? Color.orange : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if isolation == .sandboxed {
+                        Toggle("Allow network access", isOn: $networkAccess)
+                    }
+                }
             }
             .formStyle(.grouped)
             .disabled(started)
@@ -110,13 +128,21 @@ struct NewBottleSheet: View {
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .disabled(started)
-                Button(selectedRecipe == nil ? "Create" : "Create and Install") { create() }
+                Button(selectedRecipe == nil ? "Create" : "Create and Install") {
+                    if isolation == .open { confirmOpen = true } else { create() }
+                }
                     .keyboardShortcut(.defaultAction)
                     .disabled(nameProblem != nil || started)
             }
             .padding(20)
         }
         .frame(width: 500)
+        .alert("Create an open bottle?", isPresented: $confirmOpen) {
+            Button("Create Open Bottle", role: .destructive) { create() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Programs in an open bottle can read, change and delete your Mac’s files and install things that start with your Mac. Choose this only for software you fully trust.")
+        }
         .onAppear {
             if name.isEmpty { name = model.suggestedBottleName(base: "My Programs") }
         }
@@ -154,6 +180,8 @@ struct NewBottleSheet: View {
         var settings = BottleSettings()
         settings.windowsVersion = windowsVersion
         settings.graphics = graphics
+        settings.isolation = isolation
+        settings.networkAccess = isolation == .sandboxed ? networkAccess : true
         let recipe = selectedRecipe
         if recipe == nil {
             model.createBottle(name: name, runtimeID: runtimeID, settings: settings, recipe: nil) { _ in }

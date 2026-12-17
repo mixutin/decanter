@@ -97,13 +97,12 @@ public struct ShellLink: Sendable {
     }
 
     public init(url: URL) throws {
+        // Never blocks on a FIFO or device planted in a prefix: regular files only.
         let data: Data
         do {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            data = try handle.read(upToCount: ShellLink.maximumFileSize) ?? Data()
+            data = try SafePath.readRegularFile(url, maxBytes: ShellLink.maximumFileSize, followLinks: false)
         } catch {
-            throw DecanterError.invalidFile("cannot read \(url.path)")
+            throw DecanterError.invalidFile("cannot read \(url.lastPathComponent)")
         }
         try self.init(data: data)
     }

@@ -8,6 +8,10 @@ import FoundationNetworking
 /// Each download uses a dedicated `URLSession` (built from the configuration of the session
 /// passed to `init`) whose data delegate writes the body straight to a `FileHandle`, so large
 /// runtime tarballs are never held in memory. `file://` URLs are copied directly.
+///
+/// Only `https` URLs (and local `file://` URLs, used by tests and local installs) are accepted;
+/// anything else is refused with `DecanterError.downloadFailed("insecure URL …")`, and an HTTPS
+/// download that redirects to a non-HTTPS URL is stopped.
 public final class Downloader: @unchecked Sendable {
     private let session: URLSession
 
@@ -19,6 +23,7 @@ public final class Downloader: @unchecked Sendable {
     /// If expectedSHA256 is non-nil, verifies and throws DecanterError.checksumMismatch.
     public func download(from url: URL, to destination: URL, expectedSHA256: String? = nil,
                          progress: (@Sendable (Double) -> Void)? = nil) async throws {
+        try Downloader.checkAllowed(url)
         let fm = FileManager.default
         let directory = destination.deletingLastPathComponent()
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -55,6 +60,28 @@ public final class Downloader: @unchecked Sendable {
             }
             throw DecanterError.downloadFailed(error.localizedDescription)
         }
+    }
+
+    /// True for `https` URLs with a host and for local `file://` URLs.
+    public static func isAllowed(_ url: URL) -> Bool {
+        if url.isFileURL { return true }
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty else { return false }
+        return true
+    }
+
+    /// Throws `DecanterError.downloadFailed("insecure URL …")` unless `isAllowed(url)`.
+    static func checkAllowed(_ url: URL) throws {
+        guard isAllowed(url) else {
+            throw DecanterError.downloadFailed(
+                "insecure URL \(url.absoluteString): Decanter only downloads over HTTPS")
+        }
+    }
+
+    /// A redirect may only lead to another HTTPS URL (never to http:, file: or anything else).
+    static func isAllowedRedirect(_ url: URL?) -> Bool {
+        guard let target = url, !target.isFileURL else { return false }
+        return isAllowed(target)
     }
 
     /// Lowercases, trims and strips an optional "sha256:" prefix.
@@ -152,6 +179,28 @@ final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate, @unchec
         guard let http = response as? HTTPURLResponse else { return nil }
         if (200..<300).contains(http.statusCode) { return nil }
         return DecanterError.downloadFailed("HTTP \(http.statusCode) from \(sourceURL.absoluteString)")
+    }
+
+    /// Follows a redirect only when it stays on HTTPS; otherwise stops the download with
+    /// "insecure redirect …" (passing nil to the completion handler stops the redirect).
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if Downloader.isAllowedRedirect(request.url) {
+            completionHandler(request)
+            return
+        }
+        lock.lock()
+        if failure == nil {
+            let target = request.url?.absoluteString ?? "an unknown location"
+            failure = DecanterError.downloadFailed(
+                "insecure redirect from \(sourceURL.absoluteString) to \(target): "
+                + "Decanter only downloads over HTTPS")
+        }
+        lock.unlock()
+        completionHandler(nil)
+        task.cancel()
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

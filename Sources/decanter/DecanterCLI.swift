@@ -22,7 +22,8 @@ struct CLIContext {
         self.paths = paths
         self.store = store
         self.discovery = discovery
-        self.launcher = WineLauncher(store: store, discovery: discovery)
+        self.launcher = WineLauncher(store: store, discovery: discovery,
+                                     runner: ProcessRunner(inheritsLogDescriptor: true))
     }
 }
 
@@ -48,13 +49,24 @@ struct DecanterCLI {
     Bottles:
       bottles [list]                          List bottles
       bottles create <name> [--runtime ID] [--windows win10] [--arch win64|win32]
-                     [--graphics wined3d|dxvk|d3dmetal] [--no-init]
+                     [--graphics wined3d|dxvk|d3dmetal] [--isolation sandboxed|sealed|open]
+                     [--no-network] [--no-init] [--yes]
       bottles delete <name> [--yes]           Delete a bottle and everything in it
-      bottles info <name>                     Show settings, paths and pinned programs
-      bottles set <name> key=value...         Keys: windows, arch, graphics, esync, msync, retina,
-                                              hud, dxvk-async, debug, env.NAME, dll.NAME, runtime
+      bottles info <name>                     Show settings, security, paths and pinned programs
+      bottles verify <name>                   Check the bottle's isolation (exit 1 on problems)
+      bottles set <name> key=value... [--yes] Keys: windows, arch, graphics, esync, msync, retina,
+                                              hud, dxvk-async, debug, env.NAME, dll.NAME, runtime,
+                                              isolation=sandboxed|sealed|open, network=on|off, clipboard=on|off,
+                                              share+=PATH, share-=PATH (read-only shared folder)
       bottles rename <name> <new-name>
       bottles duplicate <name> <new-name>
+
+    Isolation (default: sandboxed):
+      sandboxed   No drive Z: or links to your Mac folders, and every Wine process runs in the
+                  macOS sandbox: it can write only inside its bottle and cannot read your home
+                  folder (except shared folders, read-only).
+      sealed      No drive Z: or Mac folder links, but no macOS sandbox (compatibility fallback).
+      open        Stock Wine: programs can read and change your files. Needs --yes or confirmation.
 
     Programs:
       run <bottle> <program> [--wait] [-- args...]
@@ -136,7 +148,7 @@ struct DecanterCLI {
         } catch let exitCode as ExitCode {
             return exitCode.code
         } catch {
-            printErr("error: \(error.localizedDescription)")
+            printErr("error: " + TextSanitizer.visible(error.localizedDescription, keepNewlines: true))
             return 1
         }
     }

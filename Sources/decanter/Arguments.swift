@@ -27,7 +27,7 @@ struct ExitCode: Error {
 struct Arguments {
     /// Options that always take a value (`--name N` / `--name=N`).
     static let defaultValueOptions: Set<String> = [
-        "name", "runtime", "windows", "arch", "graphics", "pin", "bottle", "dir",
+        "name", "runtime", "windows", "arch", "graphics", "pin", "bottle", "dir", "isolation",
     ]
 
     var positionals: [String] = []

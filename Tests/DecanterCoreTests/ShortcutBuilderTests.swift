@@ -91,4 +91,56 @@ final class ShortcutBuilderTests: XCTestCase {
         XCTAssertFalse(ShortcutBuilder.isValidVariableName("A-B"))
         XCTAssertFalse(ShortcutBuilder.isValidVariableName(""))
     }
+
+    func testCreateShortcutForSealedBottleStagesAndSandboxes() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("decanter-shortcut-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let paths = DecanterPaths(root: root.appendingPathComponent("data", isDirectory: true))
+        try paths.ensureDirectories()
+
+        // A managed runtime with an executable bin/wine.
+        let runtimeDir = paths.runtimesRoot.appendingPathComponent("fake", isDirectory: true)
+        let wine = runtimeDir.appendingPathComponent("wine/bin/wine")
+        try fm.createDirectory(at: wine.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: wine)
+        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o755)], ofItemAtPath: wine.path)
+        try Data(#"{"id": "managed:fake", "name": "Fake", "root": "wine"}"#.utf8)
+            .write(to: runtimeDir.appendingPathComponent("runtime.json"))
+
+        let store = BottleStore(paths: paths)
+        let bottle = try store.create(name: "Sealed", runtimeID: "managed:fake")
+        XCTAssertEqual(bottle.settings.isolation, .sandboxed)
+        let dosdevices = bottle.prefixURL.appendingPathComponent("dosdevices", isDirectory: true)
+        try fm.createDirectory(at: bottle.driveC, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dosdevices, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dosdevices.appendingPathComponent("c:").path, withDestinationPath: "../drive_c")
+        try fm.createSymbolicLink(atPath: dosdevices.appendingPathComponent("z:").path, withDestinationPath: "/")
+
+        let exe = root.appendingPathComponent("Outside/game.exe")
+        try fm.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("MZ".utf8).write(to: exe)
+
+        let launcher = WineLauncher(store: store,
+                                    discovery: RuntimeDiscovery(paths: paths, searchRoots: []),
+                                    homeDirectory: root.appendingPathComponent("home"))
+        let builder = ShortcutBuilder(launcher: launcher)
+        let app = try builder.createShortcut(name: "Game", bottle: bottle,
+                                             program: PinnedProgram(name: "Game", windowsPath: exe.path),
+                                             in: root.appendingPathComponent("Apps", isDirectory: true))
+        let script = try String(contentsOf: app.appendingPathComponent("Contents/MacOS/launcher"), encoding: .utf8)
+
+        // Sealed: drive Z: is gone and the program was copied into C:.
+        XCTAssertFalse(SafePath.itemExists(dosdevices.appendingPathComponent("z:")))
+        let staged = WineLauncher.stagingFolder(for: bottle).appendingPathComponent("game.exe")
+        XCTAssertTrue(fm.fileExists(atPath: staged.path))
+        XCTAssertTrue(script.contains(staged.path))
+        XCTAssertTrue(script.contains("export WINEDLLOVERRIDES='winemenubuilder.exe=d'"))
+        if SandboxProfile.isSupported {
+            XCTAssertTrue(script.contains("exec '/usr/bin/sandbox-exec' '-f' '\(launcher.sandboxProfileURL(for: bottle).path)'"))
+            XCTAssertTrue(fm.fileExists(atPath: launcher.sandboxProfileURL(for: bottle).path))
+        } else {
+            XCTAssertTrue(script.contains("exec '\(wine.path)'"), script)
+        }
+    }
 }

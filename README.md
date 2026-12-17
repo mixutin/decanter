@@ -12,7 +12,11 @@ them from the app, or create a double-clickable Mac shortcut for any of them.
 
 ## Features
 
-- **Bottles**: create, rename, duplicate and delete isolated Wine prefixes, each with its own settings.
+- **Bottles**: create, rename, duplicate and delete separate Wine prefixes, each with its own settings.
+- **Sandboxed by default**: Windows programs can change files only inside their bottle and cannot
+  read your personal files. Every bottle is sealed (no drive `Z:`, no links to your Mac folders, no
+  Mac menu entries) and runs in the macOS sandbox; network access and read-only shared folders are
+  per bottle. See [Security](#security).
 - **Runtime manager**: finds Wine you already have (Wine `.app` bundles, Homebrew, Game Porting
   Toolkit) and downloads and installs open-source macOS Wine builds with one click.
 - **Graphics backends**: WineD3D, DXVK (on MoltenVK), or D3DMetal if you have Apple's Game
@@ -114,6 +118,34 @@ decanter run Games "C:\Program Files (x86)\Steam\steam.exe"
 
 Run `decanter help` for every command.
 
+## Security
+
+Wine on its own does not protect your Mac: drive `Z:` is your whole disk and the Windows Desktop
+and Documents folders are your real ones. Decanter adds containment, set per bottle:
+
+| Isolation | What programs in the bottle can do |
+| --- | --- |
+| `sandboxed` (default) | Write only inside the bottle; no reading your home folder (except folders you share read-only); no starting Mac programs written into the bottle or temporary folders, no `osascript`, `launchctl`, `open`, launchd jobs or LaunchServices; no ssh-agent, Docker or other bottles' sockets; secrets in your shell environment are not passed on; optionally no network or clipboard. |
+| `sealed` | No drive `Z:` or folder links, but no macOS sandbox. For programs that do not work sandboxed. |
+| `open` | Everything your user account can do (stock Wine). Asks for confirmation. |
+
+```bash
+decanter bottles create Untrusted --no-network
+```
+
+```bash
+decanter bottles set Games share+=/Users/me/GameData network=on
+```
+
+```bash
+decanter bottles verify Games
+```
+
+In the app, these are in the **Security** section of a bottle's Settings, with a **Check
+Isolation** button; the shield in the sidebar shows each bottle's level. This makes infection of
+your Mac much harder, not impossible: read [SECURITY.md](SECURITY.md) for exactly what is enforced
+and what is not. To analyse known malware, use a virtual machine.
+
 ## Where things live
 
 | What | Where |
@@ -121,6 +153,7 @@ Run `decanter help` for every command.
 | Bottles | `~/Library/Application Support/Decanter/Bottles/<name>/` (`bottle.json` + `prefix/`) |
 | Managed Wine runtimes | `~/Library/Application Support/Decanter/Runtimes/` |
 | Logs | `~/Library/Application Support/Decanter/Logs/` |
+| Sandbox profiles | `~/Library/Application Support/Decanter/Sandbox/<bottle-id>.sb` |
 | Mac shortcuts | `~/Applications/Decanter/` |
 
 Set `DECANTER_HOME` to use a different root.
@@ -157,5 +190,6 @@ URL (HTTPS only), the Winetricks verbs and the bottle settings it needs, and ope
 - Decanter: MIT (see `LICENSE`).
 - Wine: LGPL-2.1-or-later. Decanter downloads prebuilt open-source macOS builds from
   [Gcenx/macOS_Wine_builds](https://github.com/Gcenx/macOS_Wine_builds) when you ask it to. It does not bundle them.
-- Winetricks: LGPL-2.1-or-later, downloaded on first use if it is not already installed.
+- Winetricks: LGPL-2.1-or-later. A pinned, hash-checked release is downloaded on first use if it is
+  not already installed with Homebrew.
 - D3DMetal / Game Porting Toolkit: Apple's license. Not distributed by Decanter.

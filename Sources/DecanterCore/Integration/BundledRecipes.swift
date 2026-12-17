@@ -6,7 +6,8 @@ import Foundation
 /// stops the process when its bundle is not next to the executable (for example the CLI
 /// started through the /usr/local/bin symlink the installer creates), so a lookup could
 /// crash instead of returning no recipes. To add a recipe, append its JSON here; every entry
-/// is decoded and validated with `Recipe.decode` (see RecipeTests).
+/// is decoded and validated with `Recipe.decode` (see RecipeTests); an entry whose installer is
+/// not an `https://` URL is dropped by `Recipe.bundled()`.
 enum BundledRecipes {
     static let json: [String] = [
         // epic-games

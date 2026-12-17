@@ -15,6 +15,10 @@ enum RunCommand {
 
         let bottle = try context.store.bottle(named: bottleName)
         let target = CLIHelpers.normalizeProgram(program)
+        if bottle.settings.isolation == .open {
+            IsolationCLI.printWarning("warning: “\(bottle.name)” is an open bottle: this program can read and change your Mac's files.",
+                                      strong: true)
+        }
 
         if !bottle.isInitialized {
             print("Setting up the Wine prefix for “\(bottle.name)” first (this can take a minute)…")
@@ -25,7 +29,7 @@ enum RunCommand {
             let result = try await context.launcher.runAndWait(bottle: bottle, program: target,
                                                                arguments: programArguments)
             if !result.output.isEmpty {
-                print(result.output, terminator: result.output.hasSuffix("\n") ? "" : "\n")
+                printUntrusted(result.output)
             }
             if result.status != 0 {
                 printErr("\(target) exited with status \(result.status)")
@@ -73,7 +77,7 @@ enum WinetricksCommand {
         print("Running winetricks \(verbs.joined(separator: " ")) in “\(bottle.name)”…")
         let result = try await winetricks.run(verbs: verbs, in: bottle)
         if !result.output.isEmpty {
-            print(result.output, terminator: result.output.hasSuffix("\n") ? "" : "\n")
+            printUntrusted(result.output)
         }
         if result.status != 0 {
             printErr("winetricks exited with status \(result.status)")

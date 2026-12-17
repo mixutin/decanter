@@ -54,10 +54,19 @@ public struct RecipeRunner: Sendable {
             // the bottle has no Z: drive (isolated from Mac files).
             let folder = WineLauncher.stagingFolder(for: bottle).appendingPathComponent(
                 RecipeRunner.folderName(for: recipe.id), isDirectory: true)
-            let file = folder.appendingPathComponent(installer.fileName)
+            let file = folder.appendingPathComponent(RecipeRunner.safeFileName(installer.fileName))
             status?("Downloading \(installer.fileName)")
-            try await downloader.download(from: installer.url, to: file,
+            // Download outside the bottle (programs in the bottle cannot touch Decanter's
+            // Downloads folder), then copy into the prefix through SafePath so a link planted in
+            // the prefix cannot redirect the write.
+            try store.paths.ensureDirectories()
+            let download = store.paths.downloadsRoot.appendingPathComponent(
+                "\(UUID().uuidString)-\(RecipeRunner.safeFileName(installer.fileName))")
+            defer { try? FileManager.default.removeItem(at: download) }
+            try await downloader.download(from: installer.url, to: download,
                                           expectedSHA256: installer.sha256, progress: nil)
+            try launcher.sealIfNeeded(bottle)
+            try SafePath.replaceItem(at: file, withCopyOf: download, inside: bottle.url)
 
             status?("Running the \(recipe.name) installer")
             let result = try await launcher.runAndWait(bottle: bottle, program: file.path,
@@ -66,9 +75,10 @@ public struct RecipeRunner: Sendable {
                 throw DecanterError.processFailed(command: "\(installer.fileName) installer",
                                                   status: result.status, output: result.output)
             }
-            // The installer is no longer needed once it has run.
-            try? FileManager.default.removeItem(at: file)
-            try? FileManager.default.removeItem(at: folder)
+            // The installer is no longer needed once it has run. Never follows a link the
+            // installer may have left in its place.
+            SafePath.removeItem(file, inside: bottle.prefixURL)
+            SafePath.removeItem(folder, inside: bottle.prefixURL)
         } else if let notes = recipe.notes {
             status?(notes)
         }
@@ -102,6 +112,13 @@ public struct RecipeRunner: Sendable {
             }
         }
         return out.isEmpty ? "recipe" : out
+    }
+
+    /// The installer's file name as a single path component ("/" and leading dots replaced).
+    static func safeFileName(_ name: String) -> String {
+        var out = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: "\0", with: "")
+        while out.hasPrefix(".") { out.removeFirst() }
+        return out.isEmpty ? "installer.exe" : out
     }
 
     /// True when the recipe's launchPath maps to an existing file inside the bottle.

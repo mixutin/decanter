@@ -14,8 +14,10 @@ final class WineLauncherTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
-    private func makeBottle(withZDrive: Bool) throws -> Bottle {
-        let bottle = Bottle(name: "B", url: root.appendingPathComponent("bottle", isDirectory: true))
+    private func makeBottle(withZDrive: Bool, isolation: IsolationLevel = .sandboxed) throws -> Bottle {
+        var settings = BottleSettings()
+        settings.isolation = isolation
+        let bottle = Bottle(name: "B", settings: settings, url: root.appendingPathComponent("bottle", isDirectory: true))
         let fm = FileManager.default
         let dosdevices = bottle.prefixURL.appendingPathComponent("dosdevices", isDirectory: true)
         try fm.createDirectory(at: bottle.driveC, withIntermediateDirectories: true)
@@ -37,10 +39,107 @@ final class WineLauncherTests: XCTestCase {
         return file
     }
 
-    func testOutsideFileIsUsedDirectlyWhenZExists() throws {
-        let bottle = try makeBottle(withZDrive: true)
+    func testOutsideFileIsUsedDirectlyWhenZExistsInOpenBottle() throws {
+        let bottle = try makeBottle(withZDrive: true, isolation: .open)
         let file = try makeOutsideFile()
         XCTAssertEqual(try WineLauncher.stagedProgramURL(file, in: bottle), file)
+    }
+
+    func testOutsideFileIsStagedInSealedBottleEvenWithZ() throws {
+        for level in [IsolationLevel.sealed, .sandboxed] {
+            let bottle = try makeBottle(withZDrive: true, isolation: level)
+            let file = try makeOutsideFile()
+            XCTAssertEqual(try WineLauncher.stagedProgramURL(file, in: bottle),
+                           WineLauncher.stagingFolder(for: bottle).appendingPathComponent("setup.msi"))
+            try FileManager.default.removeItem(at: bottle.url)
+        }
+    }
+
+    func testStagingNeverWritesThroughPlantedLink() throws {
+        let bottle = try makeBottle(withZDrive: false)
+        let fm = FileManager.default
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        // A program in the bottle replaced the staging folder with a link to a Mac folder.
+        let staging = WineLauncher.stagingFolder(for: bottle)
+        try fm.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: staging, withDestinationURL: outside)
+
+        let file = try makeOutsideFile()
+        let staged = try WineLauncher.stagedProgramURL(file, in: bottle)
+        XCTAssertTrue(SafePath.isInside(staged, root: bottle.prefixURL))
+        XCTAssertFalse(SafePath.isSymlink(staging))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: outside.path), [])
+
+        // A link planted at the file name itself is replaced, not followed.
+        let victim = outside.appendingPathComponent("victim")
+        try Data("mine".utf8).write(to: victim)
+        try fm.removeItem(at: staged)
+        try fm.createSymbolicLink(at: staged, withDestinationURL: victim)
+        _ = try WineLauncher.stagedProgramURL(file, in: bottle)
+        XCTAssertEqual(try Data(contentsOf: victim), Data("mine".utf8))
+        XCTAssertEqual(try Data(contentsOf: staged), Data("installer".utf8))
+    }
+
+    private func makeLauncher() -> WineLauncher {
+        WineLauncher(store: BottleStore(paths: DecanterPaths(root: root.appendingPathComponent("data"))),
+                     homeDirectory: root.appendingPathComponent("home"))
+    }
+
+    private let sampleSpec = ProcessSpec(
+        executable: URL(fileURLWithPath: "/opt/wine/bin/wine"),
+        arguments: ["C:\\app.exe", "--flag"],
+        environment: ["WINEPREFIX": "/b/prefix", "DYLD_FALLBACK_LIBRARY_PATH": "/opt/wine/lib", "PATH": "/usr/bin"],
+        currentDirectory: URL(fileURLWithPath: "/b/prefix/drive_c"))
+
+    func testIsolatedSpecUnchangedWithoutSandbox() throws {
+        let launcher = makeLauncher()
+        let runtime = WineRuntime(id: "custom:x", name: "X", kind: .custom, root: URL(fileURLWithPath: "/opt/wine"))
+        for level in [IsolationLevel.sealed, .open] {
+            let bottle = try makeBottle(withZDrive: false, isolation: level)
+            XCTAssertEqual(try launcher.isolatedSpec(sampleSpec, bottle: bottle, runtime: runtime), sampleSpec)
+            try FileManager.default.removeItem(at: bottle.url)
+        }
+        #if !os(macOS)
+        let sandboxed = try makeBottle(withZDrive: false, isolation: .sandboxed)
+        XCTAssertEqual(try launcher.isolatedSpec(sampleSpec, bottle: sandboxed, runtime: runtime), sampleSpec)
+        #endif
+    }
+
+    func testSandboxedSpecShape() {
+        let spec = WineLauncher.sandboxed(sampleSpec, profilePath: "/data/Sandbox/x.sb")
+        XCTAssertEqual(spec.executable.path, "/usr/bin/sandbox-exec")
+        XCTAssertEqual(spec.arguments, ["-f", "/data/Sandbox/x.sb", "/usr/bin/env",
+                                        "DYLD_FALLBACK_LIBRARY_PATH=/opt/wine/lib",
+                                        "/opt/wine/bin/wine", "C:\\app.exe", "--flag"])
+        XCTAssertEqual(spec.environment, sampleSpec.environment)
+        XCTAssertEqual(spec.currentDirectory, sampleSpec.currentDirectory)
+
+        var plain = sampleSpec
+        plain.environment = ["WINEPREFIX": "/b/prefix"]
+        XCTAssertEqual(WineLauncher.sandboxed(plain, profilePath: "/p.sb").arguments,
+                       ["-f", "/p.sb", "/opt/wine/bin/wine", "C:\\app.exe", "--flag"])
+    }
+
+    func testSandboxProfileLivesOutsideTheBottle() throws {
+        let launcher = makeLauncher()
+        let bottle = try makeBottle(withZDrive: false)
+        let url = launcher.sandboxProfileURL(for: bottle)
+        XCTAssertEqual(url.deletingLastPathComponent().lastPathComponent, "Sandbox")
+        XCTAssertEqual(url.lastPathComponent, bottle.id.uuidString.lowercased() + ".sb")
+        XCTAssertFalse(SafePath.isInside(url, root: bottle.url))
+    }
+
+    func testSealIfNeeded() throws {
+        let launcher = makeLauncher()
+        let open = try makeBottle(withZDrive: true, isolation: .open)
+        XCTAssertEqual(try launcher.sealIfNeeded(open), [])
+        XCTAssertTrue(SafePath.isSymlink(open.prefixURL.appendingPathComponent("dosdevices/z:")))
+        try FileManager.default.removeItem(at: open.url)
+
+        let sealed = try makeBottle(withZDrive: true, isolation: .sealed)
+        XCTAssertFalse(try launcher.sealIfNeeded(sealed).isEmpty)
+        XCTAssertFalse(SafePath.itemExists(sealed.prefixURL.appendingPathComponent("dosdevices/z:")))
     }
 
     func testOutsideFileIsCopiedIntoDriveCWhenIsolated() throws {

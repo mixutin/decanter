@@ -39,6 +39,47 @@ public enum PrefixArch: String, Codable, CaseIterable, Sendable {
     case win64, win32
 }
 
+/// How strongly a bottle is separated from the rest of the Mac.
+///
+/// Stock Wine is not a security boundary: drive Z: maps "/", the user folders inside the prefix
+/// are links to ~/Desktop, ~/Documents …, and Windows code can make raw system calls. The levels
+/// below add containment on top of Wine. See SECURITY.md for exactly what each one enforces.
+public enum IsolationLevel: String, Codable, CaseIterable, Sendable {
+    /// Sealed prefix, and every Wine process runs under the macOS sandbox (`sandbox-exec`) with a
+    /// profile that only lets it write inside the bottle's prefix and keeps it out of your home
+    /// folder. The default.
+    case sandboxed
+    /// Sealed prefix (no drive Z:, no links to your folders, no Mac menu entries), but no OS
+    /// sandbox. A compatibility fallback: a program written to attack Wine can still reach your files.
+    case sealed
+    /// Stock Wine: drive Z: is your whole Mac and the Windows user folders are your real folders.
+    case open
+
+    public var displayName: String {
+        switch self {
+        case .sandboxed: return "Sandboxed (recommended)"
+        case .sealed: return "Sealed folders only"
+        case .open: return "Open (no protection)"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .sandboxed:
+            return "Windows programs can change files only inside this bottle, cannot read your "
+                + "personal files, and cannot start Mac helpers such as AppleScript. Uses the macOS sandbox."
+        case .sealed:
+            return "The bottle has no drive for your Mac's disk and no links to your folders, but macOS "
+                + "does not sandbox it. Malware written to attack Wine could still reach your files. "
+                + "Use only if a program does not work sandboxed."
+        case .open:
+            return "No protection: drive Z: is your whole Mac and Desktop, Documents and Downloads are "
+                + "your real folders. Windows programs, and any malware in them, can read, change and "
+                + "delete your files and install things that start with your Mac."
+        }
+    }
+}
+
 public struct BottleSettings: Codable, Hashable, Sendable {
     public var windowsVersion: WindowsVersion
     public var arch: PrefixArch
@@ -59,6 +100,17 @@ public struct BottleSettings: Codable, Hashable, Sendable {
     public var environment: [String: String]
     /// Extra WINEDLLOVERRIDES entries, e.g. ["dinput8": "n,b"].
     public var dllOverrides: [String: String]
+    /// Containment level. Default (also for bottles saved before this setting existed): .sandboxed.
+    public var isolation: IsolationLevel
+    /// Whether programs may use the network (enforced only when `isolation == .sandboxed`).
+    public var networkAccess: Bool
+    /// Absolute Mac folders the bottle may READ (never write) while sandboxed. They are not
+    /// mapped as drives; a program reaches files there only once they are copied into the bottle.
+    public var sharedFolders: [String]
+    /// Whether sandboxed programs may use the Mac clipboard (copy and paste between Mac apps and
+    /// Windows programs). When off, the pasteboard service is blocked for the bottle, so a program
+    /// cannot read what you copy elsewhere (e.g. passwords). Enforced only when sandboxed.
+    public var clipboardAccess: Bool
 
     public init(
         windowsVersion: WindowsVersion = .win10,
@@ -71,7 +123,11 @@ public struct BottleSettings: Codable, Hashable, Sendable {
         dxvkAsync: Bool = true,
         wineDebug: String = "-all",
         environment: [String: String] = [:],
-        dllOverrides: [String: String] = [:]
+        dllOverrides: [String: String] = [:],
+        isolation: IsolationLevel = .sandboxed,
+        networkAccess: Bool = true,
+        sharedFolders: [String] = [],
+        clipboardAccess: Bool = true
     ) {
         self.windowsVersion = windowsVersion
         self.arch = arch
@@ -84,6 +140,10 @@ public struct BottleSettings: Codable, Hashable, Sendable {
         self.wineDebug = wineDebug
         self.environment = environment
         self.dllOverrides = dllOverrides
+        self.isolation = isolation
+        self.networkAccess = networkAccess
+        self.sharedFolders = sharedFolders
+        self.clipboardAccess = clipboardAccess
     }
 
     // Tolerant decoding: missing keys fall back to defaults so old bottle.json files keep loading.
@@ -101,5 +161,10 @@ public struct BottleSettings: Codable, Hashable, Sendable {
         wineDebug = try c.decodeIfPresent(String.self, forKey: .wineDebug) ?? d.wineDebug
         environment = try c.decodeIfPresent([String: String].self, forKey: .environment) ?? d.environment
         dllOverrides = try c.decodeIfPresent([String: String].self, forKey: .dllOverrides) ?? d.dllOverrides
+        // An unknown isolation value (e.g. written by a newer version) falls back to the safest level.
+        isolation = (try? c.decodeIfPresent(IsolationLevel.self, forKey: .isolation)) ?? d.isolation
+        networkAccess = try c.decodeIfPresent(Bool.self, forKey: .networkAccess) ?? d.networkAccess
+        sharedFolders = try c.decodeIfPresent([String].self, forKey: .sharedFolders) ?? d.sharedFolders
+        clipboardAccess = try c.decodeIfPresent(Bool.self, forKey: .clipboardAccess) ?? d.clipboardAccess
     }
 }

@@ -120,10 +120,13 @@ private struct BottleHeader: View {
                 HStack(spacing: 10) {
                     Label(model.runtimeName(for: bottle), systemImage: "shippingbox")
                     Label(bottle.settings.windowsVersion.displayName, systemImage: "macwindow")
-                    if model.isIsolated(bottle) {
-                        Label("Isolated", systemImage: "lock.shield")
-                            .help("This bottle cannot see your Mac’s files through drive Z: or linked folders.")
+                    Label {
+                        Text(isolationTitle)
+                    } icon: {
+                        Image(systemName: bottle.settings.isolation.symbolName)
+                            .foregroundStyle(bottle.settings.isolation.tint)
                     }
+                    .help(bottle.settings.isolation.helpText)
                 }
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -133,6 +136,14 @@ private struct BottleHeader: View {
             Spacer(minLength: 12)
 
             StatusBadge(bottle: bottle)
+        }
+    }
+
+    private var isolationTitle: String {
+        switch bottle.settings.isolation {
+        case .sandboxed: return "Sandboxed"
+        case .sealed: return "Sealed"
+        case .open: return "Open"
         }
     }
 }

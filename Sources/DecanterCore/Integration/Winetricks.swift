@@ -18,14 +18,40 @@ public struct WinetricksVerb: Hashable, Identifiable, Sendable {
 }
 
 /// Runs the open-source Winetricks helper script inside a bottle.
+///
+/// Security model:
+/// - The script Decanter downloads itself is pinned to one upstream release tag and checked
+///   against a SHA-256 baked into Decanter (`scriptSHA256`); a mismatching file is never run.
+///   A Homebrew `winetricks` (installed and updated by the user through Homebrew) is still
+///   preferred when present.
+/// - The script is never run from where it is stored: each run copies it into the bottle's
+///   prefix under an unguessable name (through `SafePath`, so symlinks planted in the prefix
+///   cannot redirect the copy) and starts it through `WineLauncher.isolatedSpec`, i.e. inside
+///   the same macOS sandbox as every other Wine process of a sandboxed bottle. The sandbox
+///   cannot read the user's home folder, which is why the copy is needed at all.
+/// - Its download cache (`W_CACHE`, `XDG_CACHE_HOME`) lives in `<prefix>/.decanter-cache`
+///   because the home cache is not writable from inside the sandbox. Winetricks verifies the
+///   redistributables it downloads against its own SHA-256 list.
 public struct Winetricks: Sendable {
     public let paths: DecanterPaths
     public let launcher: WineLauncher
     let downloader: Downloader
 
-    /// Official upstream location of the script (LGPL; downloaded at runtime, never bundled).
+    /// The pinned upstream release of the script (a Winetricks git tag).
+    public static let scriptVersion = "20260125"
+
+    /// Official upstream location of the pinned script (LGPL; downloaded at runtime, never bundled).
     public static let scriptDownloadURL =
-        URL(string: "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks")!
+        URL(string: "https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks")!
+
+    /// SHA-256 of `src/winetricks` at tag 20260125. Bump together with `scriptVersion`.
+    public static let scriptSHA256 = "431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b"
+
+    /// Folder inside the prefix used as winetricks' download cache.
+    public static let cacheFolderName = ".decanter-cache"
+
+    /// Folder inside the prefix that holds the per-run copy of the script.
+    static let stagedToolsFolderName = ".decanter-tools"
 
     public init(paths: DecanterPaths = .default, launcher: WineLauncher) {
         self.paths = paths
@@ -33,12 +59,19 @@ public struct Winetricks: Sendable {
         self.downloader = Downloader()
     }
 
-    /// Where `installScript()` puts the script.
+    /// Where `installScript()` puts the pinned, verified script: toolsRoot/winetricks-<version>.
     public var managedScriptURL: URL {
-        paths.toolsRoot.appendingPathComponent("winetricks")
+        paths.toolsRoot.appendingPathComponent("winetricks-\(Winetricks.scriptVersion)")
     }
 
-    /// Homebrew `winetricks` on PATH or /opt/homebrew/bin, /usr/local/bin; else paths.toolsRoot/winetricks.
+    /// `<prefix>/.decanter-cache`: winetricks' download cache for this bottle.
+    public static func cacheDirectory(for bottle: Bottle) -> URL {
+        bottle.prefixURL.appendingPathComponent(cacheFolderName, isDirectory: true)
+    }
+
+    /// Homebrew `winetricks` on PATH or /opt/homebrew/bin, /usr/local/bin; else the pinned
+    /// toolsRoot/winetricks-<version>, but only if its SHA-256 still matches `scriptSHA256`.
+    /// (An older unpinned toolsRoot/winetricks from earlier versions is ignored.)
     public func locate() -> URL? {
         let fm = FileManager.default
         var directories: [String] = []
@@ -54,21 +87,30 @@ public struct Winetricks: Sendable {
             }
         }
         let managed = managedScriptURL
-        if fm.isExecutableFile(atPath: managed.path) {
+        if Winetricks.isVerifiedScript(at: managed) {
             return managed
         }
         return nil
     }
 
-    /// Downloads the upstream script to toolsRoot/winetricks and chmods 755. Returns it.
-    /// The download is checked to really be the shell script (not an HTML error page) before it
-    /// is made executable.
+    /// True when `url` is a regular file (not a symlink) whose SHA-256 equals `scriptSHA256`.
+    static func isVerifiedScript(at url: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attributes[.type] as? FileAttributeType) == .typeRegular,
+              let digest = try? SHA256.hex(ofFileAt: url) else { return false }
+        return digest == scriptSHA256
+    }
+
+    /// Downloads the pinned upstream script to toolsRoot/winetricks-<version>, verifying it
+    /// against `scriptSHA256`, and chmods 755. Returns it.
     public func installScript() async throws -> URL {
         try paths.ensureDirectories()
         let destination = managedScriptURL
         let staging = paths.toolsRoot.appendingPathComponent(".winetricks.download")
         try? FileManager.default.removeItem(at: staging)
-        try await downloader.download(from: Winetricks.scriptDownloadURL, to: staging)
+        // Throws .checksumMismatch (and removes the partial file) when the bytes differ.
+        try await downloader.download(from: Winetricks.scriptDownloadURL, to: staging,
+                                      expectedSHA256: Winetricks.scriptSHA256)
 
         let data = try Data(contentsOf: staging)
         guard Winetricks.looksLikeWinetricksScript(data) else {
@@ -77,7 +119,8 @@ public struct Winetricks: Sendable {
         }
         try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o755)],
                                               ofItemAtPath: staging.path)
-        if FileManager.default.fileExists(atPath: destination.path) {
+        if FileManager.default.fileExists(atPath: destination.path)
+            || (try? FileManager.default.destinationOfSymbolicLink(atPath: destination.path)) != nil {
             try FileManager.default.removeItem(at: destination)
         }
         try FileManager.default.moveItem(at: staging, to: destination)
@@ -88,6 +131,9 @@ public struct Winetricks: Sendable {
     /// WINESERVER=<wineserverBinary> (PATH: see `spec`). Waits; logs. Locates or installs the
     /// script first. Throws .unsupported when cabextract is needed but cannot be found.
     /// Returns the result without throwing on a non-zero exit status.
+    ///
+    /// The script runs from a fresh copy inside the prefix, through `launcher.isolatedSpec`, so a
+    /// sandboxed bottle's winetricks run gets the same OS sandbox as its Wine processes.
     public func run(verbs: [String], in bottle: Bottle) async throws -> ProcessResult {
         if verbs.isEmpty {
             return ProcessResult(status: 0, output: "")
@@ -103,10 +149,10 @@ public struct Winetricks: Sendable {
         } else {
             script = try await installScript()
         }
-        let spec = Winetricks.spec(script: script, verbs: verbs, bottle: bottle, runtime: runtime,
-                                   base: ProcessInfo.processInfo.environment)
+        let probe = Winetricks.spec(script: script, verbs: verbs, bottle: bottle, runtime: runtime,
+                                    base: WineEnvironment.baseEnvironment(for: bottle))
         if Winetricks.needsCabextract(verbs),
-           Winetricks.findExecutable("cabextract", inPath: spec.environment["PATH"] ?? "") == nil {
+           Winetricks.findExecutable("cabextract", inPath: probe.environment["PATH"] ?? "") == nil {
             throw DecanterError.unsupported(
                 "Winetricks needs cabextract to install these components. Install it with Homebrew: "
                 + "brew install cabextract")
@@ -114,8 +160,36 @@ public struct Winetricks: Sendable {
         if !bottle.isInitialized {
             try await launcher.initializePrefix(bottle)
         }
+
+        // Host-side writes into the prefix go through SafePath (the prefix is attacker-writable).
+        let prefix = bottle.prefixURL
+        try SafePath.ensureRealDirectory(Winetricks.cacheDirectory(for: bottle), inside: prefix)
+        let staged = try Winetricks.stageScript(script, in: bottle)
+        defer { SafePath.removeItem(staged, inside: prefix) }
+
+        let spec = Winetricks.spec(script: staged, verbs: verbs, bottle: bottle, runtime: runtime,
+                                   base: WineEnvironment.baseEnvironment(for: bottle))
+        let isolated = try launcher.isolatedSpec(spec, bottle: bottle, runtime: runtime)
         let log = launcher.logFile(for: bottle, label: "winetricks")
-        return try await ProcessRunner().run(spec, log: log)
+        return try await ProcessRunner().run(isolated, log: log)
+    }
+
+    /// Copies `script` to `<prefix>/.decanter-tools/winetricks-<random>` (mode 0755) and returns
+    /// the copy. The folder is made a real directory inside the prefix first; the copy goes to an
+    /// unguessable name, so nothing planted in the prefix can redirect it.
+    static func stageScript(_ script: URL, in bottle: Bottle) throws -> URL {
+        let prefix = bottle.prefixURL
+        let folder = prefix.appendingPathComponent(stagedToolsFolderName, isDirectory: true)
+        try SafePath.ensureRealDirectory(folder, inside: prefix)
+        // Drop copies left behind by earlier runs that were interrupted (descriptor-based: never
+        // follows a link the bottle may have put there).
+        SafePath.removeEntries(withPrefix: "winetricks-", in: folder, inside: prefix)
+        let destination = folder.appendingPathComponent("winetricks-\(UUID().uuidString)")
+        // Read through the resolved source (a Homebrew symlink is fine) and write a new file
+        // (O_CREAT | O_EXCL | O_NOFOLLOW under a random name, then renamed into place).
+        try SafePath.replaceItem(at: destination, withCopyOf: SafePath.resolved(script), inside: prefix,
+                                 mode: 0o755)
+        return destination
     }
 
     /// Homebrew's bin folders (Apple Silicon, Intel). An app started from Finder or the Dock
@@ -123,8 +197,10 @@ public struct Winetricks: Sendable {
     /// (cabextract, 7z, unzstd) would not be found without them.
     static let homebrewBinDirectories = ["/opt/homebrew/bin", "/usr/local/bin"]
 
-    /// Pure: the process spec used by `run`. PATH is the runtime's bin folder, then Homebrew's
-    /// bin folders, then the inherited PATH (or the system default), without duplicates.
+    /// Pure: the process spec used by `run` (before `isolatedSpec`). PATH is the runtime's bin
+    /// folder, then Homebrew's bin folders, then the inherited PATH (or the system default),
+    /// without duplicates. The download cache is `<prefix>/.decanter-cache` and the working
+    /// directory is the prefix.
     public static func spec(script: URL, verbs: [String], bottle: Bottle, runtime: WineRuntime,
                             base: [String: String]) -> ProcessSpec {
         var directories = [runtime.binDirectory.path] + homebrewBinDirectories
@@ -133,16 +209,20 @@ public struct Winetricks: Sendable {
         where !directory.isEmpty && !directories.contains(directory) {
             directories.append(directory)
         }
+        let cache = cacheDirectory(for: bottle).path
         let extra: [String: String] = [
             "WINE": runtime.wineBinary.path,
             "WINESERVER": runtime.wineserverBinary.path,
             // Never let the script replace itself with an unverified newer copy.
             "WINETRICKS_LATEST_VERSION_CHECK": "disabled",
             "PATH": directories.joined(separator: ":"),
+            // The home cache is not writable from inside the sandbox.
+            "W_CACHE": cache,
+            "XDG_CACHE_HOME": cache,
         ]
         let env = WineEnvironment.make(bottle: bottle, runtime: runtime, base: base, extra: extra)
         return ProcessSpec(executable: script, arguments: ["-q"] + verbs, environment: env,
-                           currentDirectory: bottle.url)
+                           currentDirectory: bottle.prefixURL)
     }
 
     /// Verbs are plain words such as "vcrun2022" or "win10" / "csmt=on". Anything that looks like

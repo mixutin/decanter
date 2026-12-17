@@ -1,4 +1,5 @@
 import Foundation
+import DecanterCore
 #if canImport(Darwin)
 import Darwin
 #elseif canImport(Glibc)
@@ -23,7 +24,10 @@ func printErr(_ text: String) {
 }
 
 /// Prints rows as left-aligned columns separated by two spaces, with an upper-case header.
-func printTable(headers: [String], rows: [[String]]) {
+/// Cells are passed through `TextSanitizer.visible` (names and paths come from inside bottles and
+/// must not carry terminal escape sequences).
+func printTable(headers: [String], rows rawRows: [[String]]) {
+    let rows = rawRows.map { row in row.map { TextSanitizer.visible($0) } }
     let columnCount = headers.count
     var widths = headers.map { $0.count }
     for row in rows {
@@ -49,6 +53,13 @@ func printTable(headers: [String], rows: [[String]]) {
     for row in rows {
         print(line(row))
     }
+}
+
+/// Prints text that came from a bottle (program output, file names): control characters other
+/// than newline and tab are shown as `\u{…}` escapes.
+func printUntrusted(_ text: String) {
+    let safe = TextSanitizer.visible(text, keepNewlines: true)
+    print(safe, terminator: safe.hasSuffix("\n") ? "" : "\n")
 }
 
 /// "12.3 MB" style sizes (decimal units).

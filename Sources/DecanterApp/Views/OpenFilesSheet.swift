@@ -53,7 +53,14 @@ struct OpenFilesSheet: View {
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.orange)
             }
-            Text("Windows programs run with your Mac user’s permissions, and Wine is not a security sandbox. Only run software from sources you trust. For extra safety, run it in a new bottle and isolate that bottle from your Mac files in its Settings.")
+            if let id = bottleID, let bottle = model.bottle(id: id), bottle.settings.isolation == .open {
+                Label("“\(bottle.name)” is an open bottle: programs in it can read and change your Mac’s files.",
+                      systemImage: "exclamationmark.shield")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Sandboxed bottles keep programs away from your personal files, but no sandbox is perfect: only run software from sources you trust. To keep a program apart from everything else, run it in a new bottle.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

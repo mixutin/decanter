@@ -144,4 +144,22 @@ final class RecipeTests: XCTestCase {
         XCTAssertEqual(RecipeRunner.folderName(for: "../x"), "---x")
         XCTAssertEqual(RecipeRunner.folderName(for: ""), "recipe")
     }
+
+    func testNonHTTPSInstallerRecipesAreDropped() {
+        let texts = [
+            #"{"id":"plain","name":"Plain","installer":{"url":"http://example.com/x.exe","fileName":"x.exe"}}"#,
+            #"{"id":"ftp","name":"FTP","installer":{"url":"ftp://example.com/x.exe","fileName":"x.exe"}}"#,
+            #"{"id":"local","name":"Local","installer":{"url":"file:///tmp/x.exe","fileName":"x.exe"}}"#,
+            #"{"id":"good","name":"Good","installer":{"url":"https://example.com/x.exe","fileName":"x.exe"}}"#,
+        ]
+        XCTAssertEqual(Recipe.bundled(from: texts).map { $0.id }, ["good"])
+        XCTAssertFalse(Recipe.isAllowedInstallerURL(URL(string: "http://example.com/x.exe")!))
+        XCTAssertFalse(Recipe.isAllowedInstallerURL(URL(fileURLWithPath: "/tmp/x.exe")))
+        XCTAssertTrue(Recipe.isAllowedInstallerURL(URL(string: "https://example.com/x.exe")!))
+        for recipe in Recipe.bundled() {
+            if let installer = recipe.installer {
+                XCTAssertEqual(installer.url.scheme, "https", recipe.id)
+            }
+        }
+    }
 }

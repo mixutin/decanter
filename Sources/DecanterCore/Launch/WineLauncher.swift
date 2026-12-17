@@ -26,16 +26,24 @@ public enum WineTool: String, CaseIterable, Sendable {
 }
 
 /// Starts Wine processes inside bottles.
+///
+/// Every Wine process (wineboot, reg, programs, tools, wineserver) is started through
+/// `isolatedSpec`, which wraps it in the macOS sandbox for `.sandboxed` bottles, and bottles that
+/// are not `.open` are sealed (`PrefixSealer`) after `wineboot --init` and before every launch.
 public final class WineLauncher: @unchecked Sendable {
     public let store: BottleStore
     public let discovery: RuntimeDiscovery
     public let runner: ProcessRunner
+    /// The user's home folder, which sandboxed bottles may not read or write.
+    public let homeDirectory: URL
 
     public init(store: BottleStore, discovery: RuntimeDiscovery = RuntimeDiscovery(),
-                runner: ProcessRunner = ProcessRunner()) {
+                runner: ProcessRunner = ProcessRunner(),
+                homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.store = store
         self.discovery = discovery
         self.runner = runner
+        self.homeDirectory = homeDirectory
     }
 
     // MARK: - Runtime and specs
@@ -61,7 +69,7 @@ public final class WineLauncher: @unchecked Sendable {
         let runtime = try self.runtime(for: bottle)
         try WineLauncher.checkHostCanRun(runtime)
         let env = WineEnvironment.make(bottle: bottle, runtime: runtime,
-                                       base: ProcessInfo.processInfo.environment,
+                                       base: WineEnvironment.baseEnvironment(for: bottle),
                                        extra: extraEnvironment)
         return ProcessSpec(executable: runtime.wineBinary, arguments: wineArguments,
                            environment: env, currentDirectory: currentDirectory)
@@ -72,8 +80,113 @@ public final class WineLauncher: @unchecked Sendable {
         let runtime = try self.runtime(for: bottle)
         try WineLauncher.checkHostCanRun(runtime)
         let env = WineEnvironment.make(bottle: bottle, runtime: runtime,
-                                       base: ProcessInfo.processInfo.environment)
+                                       base: WineEnvironment.baseEnvironment(for: bottle))
         return ProcessSpec(executable: runtime.wineserverBinary, arguments: arguments, environment: env)
+    }
+
+    /// `spec(...)` wrapped by `isolatedSpec`: what Decanter actually runs.
+    func isolatedWineSpec(bottle: Bottle, wineArguments: [String], extraEnvironment: [String: String] = [:],
+                          currentDirectory: URL? = nil) throws -> ProcessSpec {
+        let raw = try spec(bottle: bottle, wineArguments: wineArguments, extraEnvironment: extraEnvironment,
+                           currentDirectory: currentDirectory)
+        return try isolatedSpec(raw, bottle: bottle, runtime: try runtime(for: bottle))
+    }
+
+    /// `wineserverSpec(...)` wrapped by `isolatedSpec`.
+    func isolatedWineserverSpec(bottle: Bottle, arguments: [String]) throws -> ProcessSpec {
+        let raw = try wineserverSpec(bottle: bottle, arguments: arguments)
+        return try isolatedSpec(raw, bottle: bottle, runtime: try runtime(for: bottle))
+    }
+
+    // MARK: - Isolation
+
+    /// `<paths.root>/Sandbox/<bottle id>.sb`: the bottle's sandbox profile. Outside the bottle, so
+    /// nothing running in the bottle can change it.
+    public func sandboxProfileURL(for bottle: Bottle) -> URL {
+        store.paths.root
+            .appendingPathComponent("Sandbox", isDirectory: true)
+            .appendingPathComponent(bottle.id.uuidString.lowercased() + ".sb")
+    }
+
+    /// The process Decanter must really start for `spec` (a Wine process of `bottle`).
+    ///
+    /// `.sandboxed` on a host with sandbox-exec: makes sure the prefix is a real folder inside
+    /// the bottle, creates Wine's per-user server folder (`/private/tmp/.wine-<uid>`, mode 0700,
+    /// which the profile does not let the bottle create or change), (re)writes the profile
+    /// (`sandboxProfileURL`, mode 0644) and returns
+    /// `/usr/bin/sandbox-exec -f <profile> <executable> <arguments…>` with the same environment
+    /// and working directory. `spec.executable`, when outside the runtime, is added to the readable and executable paths
+    /// (e.g. a winetricks script staged in the prefix). DYLD_* variables are passed again through
+    /// `/usr/bin/env` because macOS strips them when starting a protected system binary such as
+    /// sandbox-exec. `.sandboxed` on a host without sandbox-exec (Linux, tests), `.sealed` and
+    /// `.open`: `spec` unchanged.
+    public func isolatedSpec(_ spec: ProcessSpec, bottle: Bottle, runtime: WineRuntime,
+                             extraReadable: [URL] = [], extraWritable: [URL] = []) throws -> ProcessSpec {
+        guard bottle.settings.isolation == .sandboxed, SandboxProfile.isSupported else { return spec }
+        // A program in the bottle could have replaced the prefix with a link to, say, the home
+        // folder; the profile would then allow writing there.
+        try SafePath.ensureRealDirectory(bottle.prefixURL, inside: bottle.url)
+        try WineLauncher.prepareWineServerRoot(SandboxProfile.wineServerRoot(uid: UInt32(getuid())))
+        // The runtime's own binaries are covered by the runtime rules; anything else started
+        // directly (the staged winetricks script) is allowed by its exact path.
+        let extraExecutable = SafePath.isInside(spec.executable, root: runtime.root) ? [] : [spec.executable]
+        let profile = SandboxProfile.make(bottle: bottle, runtime: runtime, home: homeDirectory,
+                                          extraReadable: extraReadable + extraExecutable,
+                                          extraWritable: extraWritable,
+                                          extraExecutable: extraExecutable)
+        let profileURL = sandboxProfileURL(for: bottle)
+        let fm = FileManager.default
+        try fm.createDirectory(at: profileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(profile.utf8).write(to: profileURL, options: .atomic)
+        try fm.setAttributes([.posixPermissions: NSNumber(value: 0o644)], ofItemAtPath: profileURL.path)
+        return WineLauncher.sandboxed(spec, profilePath: profileURL.path)
+    }
+
+    /// Creates Wine's server folder (mode 0700) when missing. Sandboxed bottles may not create or
+    /// rename it themselves (only their own server directory inside it), so no bottle can plant or
+    /// hijack another bottle's wineserver there.
+    static func prepareWineServerRoot(_ path: String) throws {
+        if mkdir(path, 0o700) != 0 && errno != EEXIST {
+            throw DecanterError.unsupported("cannot create \(path) (error \(errno))")
+        }
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+              info.st_uid == getuid() else {
+            throw DecanterError.unsupported("\(path) is not a folder owned by you; remove it and try again")
+        }
+        if (info.st_mode & 0o077) != 0 {
+            _ = chmod(path, 0o700)
+        }
+    }
+
+    static let envPath = "/usr/bin/env"
+
+    /// Pure: `spec` run as `sandbox-exec -f <profilePath> [/usr/bin/env DYLD_…=…] <executable> <args…>`.
+    static func sandboxed(_ spec: ProcessSpec, profilePath: String) -> ProcessSpec {
+        var arguments = ["-f", profilePath]
+        let dyldKeys = spec.environment.keys
+            .filter { $0.hasPrefix("DYLD_") && ShortcutBuilder.isValidVariableName($0) }
+            .sorted()
+        // env would read an executable path containing "=" as one more assignment.
+        if !dyldKeys.isEmpty && !spec.executable.path.contains("=") {
+            arguments.append(envPath)
+            arguments += dyldKeys.map { "\($0)=\(spec.environment[$0] ?? "")" }
+        }
+        arguments.append(spec.executable.path)
+        arguments += spec.arguments
+        return ProcessSpec(executable: URL(fileURLWithPath: SandboxProfile.sandboxExecPath),
+                           arguments: arguments, environment: spec.environment,
+                           currentDirectory: spec.currentDirectory)
+    }
+
+    /// For bottles that are not `.open`: makes sure the prefix is a real folder inside the bottle
+    /// and runs `PrefixSealer.seal`. Returns the changes made. Cheap and idempotent; runs before
+    /// every launch.
+    @discardableResult
+    public func sealIfNeeded(_ bottle: Bottle) throws -> [String] {
+        guard bottle.settings.isolation != .open else { return [] }
+        try SafePath.ensureRealDirectory(bottle.prefixURL, inside: bottle.url)
+        return try PrefixSealer.seal(prefix: bottle.prefixURL)
     }
 
     // MARK: - Prefix management
@@ -83,9 +196,9 @@ public final class WineLauncher: @unchecked Sendable {
         guard bottle.settings.arch.isSupportedOnThisHost else {
             throw DecanterError.unsupported(PrefixArch.win32UnsupportedMessage)
         }
-        try FileManager.default.createDirectory(at: bottle.prefixURL, withIntermediateDirectories: true)
+        try SafePath.ensureRealDirectory(bottle.prefixURL, inside: bottle.url)
         let log = logFile(for: bottle, label: "init")
-        let boot = try spec(bottle: bottle, wineArguments: ["wineboot", "--init"])
+        let boot = try isolatedWineSpec(bottle: bottle, wineArguments: ["wineboot", "--init"])
         let result = try await runner.run(boot, log: log)
         guard result.status == 0 else {
             throw DecanterError.processFailed(command: boot.commandLine, status: result.status,
@@ -96,6 +209,8 @@ public final class WineLauncher: @unchecked Sendable {
         try await applyRegistry(bottle, log: log)
         // Fresh prefix, nothing else running: wait so system.reg exists (isInitialized) afterwards.
         try? await waitForWineserver(bottle, log: log)
+        // wineboot created drive Z: → / and links to ~/Desktop, ~/Documents …: cut them.
+        try sealIfNeeded(bottle)
     }
 
     /// Re-applies registry settings after a settings change. Initialises the prefix first if
@@ -110,7 +225,7 @@ public final class WineLauncher: @unchecked Sendable {
 
     private func applyRegistry(_ bottle: Bottle, log: URL) async throws {
         for arguments in RegistryCommand.commands(for: bottle.settings) {
-            let regSpec = try spec(bottle: bottle, wineArguments: arguments)
+            let regSpec = try isolatedWineSpec(bottle: bottle, wineArguments: arguments)
             let result = try await runner.run(regSpec, log: log)
             guard result.status == 0 else {
                 throw DecanterError.processFailed(command: regSpec.commandLine, status: result.status,
@@ -121,7 +236,7 @@ public final class WineLauncher: @unchecked Sendable {
 
     /// `wineserver -w`: waits until the bottle's wineserver has exited (registry saved).
     private func waitForWineserver(_ bottle: Bottle, log: URL?) async throws {
-        let waitSpec = try wineserverSpec(bottle: bottle, arguments: ["-w"])
+        let waitSpec = try isolatedWineserverSpec(bottle: bottle, arguments: ["-w"])
         _ = try await runner.run(waitSpec, log: log)
     }
 
@@ -150,13 +265,14 @@ public final class WineLauncher: @unchecked Sendable {
         if !bottle.isInitialized {
             try await initializePrefix(bottle)
         }
-        let toolSpec = try spec(bottle: bottle, wineArguments: tool.wineArguments)
+        try sealIfNeeded(bottle)
+        let toolSpec = try isolatedWineSpec(bottle: bottle, wineArguments: tool.wineArguments)
         return try runner.spawn(toolSpec, log: logFile(for: bottle, label: tool.rawValue))
     }
 
     /// `wineserver -k` for the bottle (waits). A non-zero status (e.g. no server running) is ignored.
     public func killAll(in bottle: Bottle) async throws {
-        let killSpec = try wineserverSpec(bottle: bottle, arguments: ["-k"])
+        let killSpec = try isolatedWineserverSpec(bottle: bottle, arguments: ["-k"])
         _ = try await runner.run(killSpec, log: nil)
     }
 
@@ -265,9 +381,12 @@ public final class WineLauncher: @unchecked Sendable {
     }
 
     /// Resolves a host or Windows path to an existing host file. Throws .programNotFound.
-    func resolveProgram(_ program: String, in bottle: Bottle) throws -> URL {
+    /// Windows paths are mapped through the bottle's (sealed) dosdevices; Mac paths count as
+    /// chosen by the user.
+    func resolveProgram(_ program: String, in bottle: Bottle) throws -> ResolvedProgram {
         let url: URL
-        if WineLauncher.looksLikeWindowsPath(program) {
+        let isWindowsPath = WineLauncher.looksLikeWindowsPath(program)
+        if isWindowsPath {
             guard let mapped = PathMapper(prefix: bottle.prefixURL).hostURL(forWindowsPath: program) else {
                 throw DecanterError.programNotFound(program)
             }
@@ -279,7 +398,7 @@ public final class WineLauncher: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw DecanterError.programNotFound(program)
         }
-        return url
+        return ResolvedProgram(url: url, chosenByUser: !isWindowsPath)
     }
 
     private struct PreparedProgram {
@@ -292,22 +411,50 @@ public final class WineLauncher: @unchecked Sendable {
         bottle.driveC.appendingPathComponent("users/Public/Downloads/Decanter", isDirectory: true)
     }
 
-    /// `hostURL` itself when Wine can see it in this bottle (it is inside drive_c, or drive Z:
-    /// still maps the Mac disk). Otherwise — a bottle isolated from Mac files — the file is
-    /// copied into `stagingFolder(for:)` (replacing an earlier copy) and the copy is returned.
-    public static func stagedProgramURL(_ hostURL: URL, in bottle: Bottle) throws -> URL {
+    /// Where the program a launch names lives, and whether the user picked it from outside.
+    struct ResolvedProgram {
+        var url: URL
+        /// True for a Mac path given by the user (file picker, drag and drop, CLI argument):
+        /// only such files may be copied into the bottle. Windows paths come from the bottle's
+        /// own content (Start Menu, pins, recipes) and must stay inside drive C:.
+        var chosenByUser: Bool
+    }
+
+    /// `hostURL` itself when Wine can see it in this bottle: it is inside drive_c, or the bottle
+    /// is `.open` and drive Z: still maps the Mac disk. Otherwise (a sealed or sandboxed bottle,
+    /// or one without Z:) a file the user chose (`chosenByUser`) is copied into
+    /// `stagingFolder(for:)`, replacing an earlier copy, and the copy is returned. Anything else
+    /// is refused: a path that came from the bottle's own content (a Start Menu shortcut, a
+    /// drive letter) and leads outside drive C: could be a planted link to a private file, and
+    /// copying it would hand that file to the program.
+    ///
+    /// The copy is made through `SafePath.replaceItem` (descriptor-based, never follows a link
+    /// in the prefix). Its source is resolved first and must be a regular file outside the bottle
+    /// folder.
+    public static func stagedProgramURL(_ hostURL: URL, in bottle: Bottle, chosenByUser: Bool = true) throws -> URL {
         let mapper = PathMapper(prefix: bottle.prefixURL)
-        if mapper.isInsideDriveC(hostURL) || mapper.driveRoot(letter: "z") != nil {
+        let driveC = bottle.driveC
+        let resolvedHost = SafePath.resolved(hostURL)
+        if mapper.isInsideDriveC(hostURL) && (bottle.settings.isolation == .open || chosenByUser
+                                              || SafePath.isInside(resolvedHost, root: driveC)) {
             return hostURL
         }
-        let fm = FileManager.default
-        let folder = stagingFolder(for: bottle)
-        let copy = folder.appendingPathComponent(hostURL.lastPathComponent)
-        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        if (try? fm.attributesOfItem(atPath: copy.path)) != nil {
-            try fm.removeItem(at: copy)
+        if bottle.settings.isolation == .open && mapper.driveRoot(letter: "z") != nil {
+            return hostURL
         }
-        try fm.copyItem(at: hostURL.resolvingSymlinksInPath(), to: copy)
+        guard chosenByUser else {
+            throw DecanterError.unsupported(
+                "“\(TextSanitizer.visible(hostURL.lastPathComponent))” is not on the bottle's drive C:; "
+                + "Decanter does not copy files named by the bottle's own shortcuts or drives.")
+        }
+        let lexicallyInBottle = SafePath.relativeComponents(of: hostURL, below: bottle.url) != nil
+        if lexicallyInBottle || SafePath.isInside(resolvedHost, root: bottle.url)
+            || SafePath.isInside(hostURL.deletingLastPathComponent(), root: bottle.url) {
+            throw DecanterError.unsupported(
+                "“\(TextSanitizer.visible(hostURL.lastPathComponent))” leads to a file in the bottle outside drive C:; refusing to copy it.")
+        }
+        let copy = stagingFolder(for: bottle).appendingPathComponent(hostURL.lastPathComponent)
+        try SafePath.replaceItem(at: copy, withCopyOf: resolvedHost, inside: bottle.url)
         return copy
     }
 
@@ -316,10 +463,13 @@ public final class WineLauncher: @unchecked Sendable {
         if !bottle.isInitialized {
             try await initializePrefix(bottle)
         }
-        let hostURL = try WineLauncher.stagedProgramURL(resolveProgram(program, in: bottle), in: bottle)
+        try sealIfNeeded(bottle)
+        let resolved = try resolveProgram(program, in: bottle)
+        let hostURL = try WineLauncher.stagedProgramURL(resolved.url, in: bottle,
+                                                        chosenByUser: resolved.chosenByUser)
         let wineArgs = WineLauncher.wineArguments(forProgramAt: hostURL, arguments: arguments,
                                                   prefix: bottle.prefixURL)
-        let programSpec = try spec(bottle: bottle, wineArguments: wineArgs,
+        let programSpec = try isolatedWineSpec(bottle: bottle, wineArguments: wineArgs,
                                    extraEnvironment: environment,
                                    currentDirectory: hostURL.deletingLastPathComponent())
         return PreparedProgram(spec: programSpec, log: logFile(for: bottle, label: hostURL.lastPathComponent))

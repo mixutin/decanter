@@ -46,7 +46,7 @@ final class WineEnvironmentTests: XCTestCase {
         XCTAssertNil(env["MTL_HUD_ENABLED"])
         XCTAssertNil(env["DXVK_ASYNC"])
         XCTAssertNil(env["WINED3DMETAL"])
-        XCTAssertNil(env["WINEDLLOVERRIDES"])
+        XCTAssertEqual(env["WINEDLLOVERRIDES"], "winemenubuilder.exe=d")
         XCTAssertEqual(env["DYLD_FALLBACK_LIBRARY_PATH"], libPaths[0] + ":/opt/lib")
         XCTAssertEqual(env["PATH"], runtime.binDirectory.path + ":/usr/bin:/bin")
         XCTAssertEqual(env["HOME"], "/home/tester")
@@ -72,7 +72,7 @@ final class WineEnvironmentTests: XCTestCase {
     func testDXVK() {
         let settings = BottleSettings(graphics: .dxvk, dxvkAsync: true, dllOverrides: ["dinput8": "n,b"])
         let env = WineEnvironment.make(bottle: makeBottle(settings), runtime: runtime, base: base)
-        XCTAssertEqual(env["WINEDLLOVERRIDES"], "d3d9,d3d10core,d3d11,dxgi=n,b;dinput8=n,b")
+        XCTAssertEqual(env["WINEDLLOVERRIDES"], "d3d9,d3d10core,d3d11,dxgi=n,b;dinput8=n,b;winemenubuilder.exe=d")
         XCTAssertEqual(env["DXVK_ASYNC"], "1")
         XCTAssertNil(env["WINED3DMETAL"])
 
@@ -84,15 +84,38 @@ final class WineEnvironmentTests: XCTestCase {
     func testD3DMetal() {
         let settings = BottleSettings(graphics: .d3dmetal)
         let env = WineEnvironment.make(bottle: makeBottle(settings), runtime: runtime, base: base)
-        XCTAssertEqual(env["WINEDLLOVERRIDES"], "dxgi,d3d11,d3d12=n,b")
+        XCTAssertEqual(env["WINEDLLOVERRIDES"], "dxgi,d3d11,d3d12=n,b;winemenubuilder.exe=d")
         XCTAssertEqual(env["WINED3DMETAL"], "1")
         XCTAssertNil(env["DXVK_ASYNC"])
     }
 
     func testDllOverridesValue() {
-        XCTAssertNil(WineEnvironment.dllOverridesValue(for: BottleSettings()))
+        XCTAssertEqual(WineEnvironment.dllOverridesValue(for: BottleSettings()), "winemenubuilder.exe=d")
         XCTAssertEqual(WineEnvironment.dllOverridesValue(for: BottleSettings(dllOverrides: ["b": "n", "a": "b"])),
+                       "a=b;b=n;winemenubuilder.exe=d")
+        XCTAssertNil(WineEnvironment.dllOverridesValue(for: BottleSettings(isolation: .open)))
+        XCTAssertEqual(WineEnvironment.dllOverridesValue(for: BottleSettings(dllOverrides: ["b": "n", "a": "b"],
+                                                                             isolation: .open)),
                        "a=b;b=n")
+        // A custom override cannot switch winemenubuilder back on in a sealed bottle.
+        XCTAssertEqual(WineEnvironment.dllOverridesValue(
+            for: BottleSettings(dllOverrides: ["winemenubuilder.exe": "b"], isolation: .sealed)),
+                       "winemenubuilder.exe=d")
+    }
+
+    func testOpenBottleHasNoOverridesByDefault() {
+        let env = WineEnvironment.make(bottle: makeBottle(BottleSettings(isolation: .open)), runtime: runtime, base: base)
+        XCTAssertNil(env["WINEDLLOVERRIDES"])
+    }
+
+    func testCustomEnvironmentCannotReenableMenubuilder() {
+        let settings = BottleSettings(environment: ["WINEDLLOVERRIDES": "winemenubuilder=n;foo=b"])
+        let env = WineEnvironment.make(bottle: makeBottle(settings), runtime: runtime, base: base,
+                                       extra: [:])
+        XCTAssertEqual(env["WINEDLLOVERRIDES"], "foo=b;winemenubuilder.exe=d")
+        let open = BottleSettings(environment: ["WINEDLLOVERRIDES": "winemenubuilder=n"], isolation: .open)
+        XCTAssertEqual(WineEnvironment.make(bottle: makeBottle(open), runtime: runtime, base: base)["WINEDLLOVERRIDES"],
+                       "winemenubuilder=n")
     }
 
     func testOverridesOrder() {

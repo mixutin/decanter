@@ -27,6 +27,9 @@ public struct ProgramScanner: Sendable {
     static let programFilesMaxDepth = 3
     /// Upper bound on shortcuts inspected per bottle (protects against pathological prefixes).
     static let maxShortcuts = 2000
+    /// Upper bound on folder entries looked at per walk (a prefix is attacker-controlled; it can
+    /// hold millions of files).
+    static let maxEntriesWalked = 50_000
 
     /// Wine's own placeholder folders under Program Files; their .exe files are Wine builtins.
     static let ignoredProgramFilesFolders: Set<String> = [
@@ -37,6 +40,10 @@ public struct ProgramScanner: Sendable {
     public init() {}
 
     public func scan(bottle: Bottle) -> [DiscoveredProgram] {
+        // drive_c (or the prefix) swapped for a link: list nothing until it is sealed again.
+        guard ProgramScanner.isRealDirectory(bottle.prefixURL), ProgramScanner.isRealDirectory(bottle.driveC) else {
+            return []
+        }
         let mapper = PathMapper(prefix: bottle.prefixURL)
         var byID: [String: DiscoveredProgram] = [:]
 
@@ -83,6 +90,10 @@ public struct ProgramScanner: Sendable {
                 .appendingPathComponent(tail, isDirectory: true),
         ]
         let users = driveC.appendingPathComponent("users", isDirectory: true)
+        guard ProgramScanner.isRealDirectory(driveC), ProgramScanner.isRealDirectory(users) else {
+            return [driveC.appendingPathComponent("ProgramData", isDirectory: true)
+                .appendingPathComponent(tail, isDirectory: true)].filter { ProgramScanner.isRealDirectory($0) }
+        }
         let userNames = (try? fm.contentsOfDirectory(atPath: users.path)) ?? []
         for user in userNames.sorted() {
             folders.append(users.appendingPathComponent(user, isDirectory: true)
@@ -94,8 +105,10 @@ public struct ProgramScanner: Sendable {
 
     func startMenuPrograms(bottle: Bottle, mapper: PathMapper) -> [DiscoveredProgram] {
         var links: [URL] = []
+        var budget = ProgramScanner.maxEntriesWalked
         for folder in startMenuFolders(driveC: bottle.driveC) {
-            ProgramScanner.walk(folder, depth: 0, maxDepth: ProgramScanner.startMenuMaxDepth) { file in
+            ProgramScanner.walk(folder, depth: 0, maxDepth: ProgramScanner.startMenuMaxDepth,
+                                budget: &budget) { file in
                 if file.pathExtension.lowercased() == "lnk" && links.count < ProgramScanner.maxShortcuts {
                     links.append(file)
                 }
@@ -110,7 +123,8 @@ public struct ProgramScanner: Sendable {
             let hostURL = resolved.hostURL
             guard ProgramScanner.isExe(hostURL),
                   !ProgramScanner.isExcluded(fileName: hostURL.lastPathComponent),
-                  ProgramScanner.isRegularFile(hostURL) else { continue }
+                  ProgramScanner.isRegularFile(hostURL),
+                  ProgramScanner.isOnDriveC(hostURL, bottle: bottle) else { continue }
             let name = link.deletingPathExtension().lastPathComponent
             result.append(DiscoveredProgram(name: name.isEmpty ? hostURL.deletingPathExtension().lastPathComponent : name,
                                             windowsPath: resolved.windowsPath,
@@ -120,8 +134,17 @@ public struct ProgramScanner: Sendable {
         return result
     }
 
+    /// True when `url`, with every link resolved, is inside the bottle's drive_c. A shortcut
+    /// (written by a program in the bottle) can point anywhere — `..\\..\\..\\private\\tmp\\x.exe`,
+    /// a drive letter mapped somewhere else, a link to a private file — and whatever is listed
+    /// here can later be launched; so only programs really on drive C: are listed.
+    static func isOnDriveC(_ url: URL, bottle: Bottle) -> Bool {
+        SafePath.isInside(url, root: bottle.driveC)
+    }
+
     /// Maps a shortcut target to a host file and a Windows path. Absolute Windows paths go
     /// through PathMapper; relative paths are resolved against the shortcut's folder.
+    /// Callers must still check `isOnDriveC`.
     func resolveTarget(_ target: String, linkURL: URL, mapper: PathMapper) -> (hostURL: URL, windowsPath: String)? {
         let scalars = Array(target.unicodeScalars)
         let isAbsoluteWindows = scalars.count >= 3 && scalars[1] == ":"
@@ -144,19 +167,22 @@ public struct ProgramScanner: Sendable {
         var result: [DiscoveredProgram] = []
         for folderName in ["Program Files", "Program Files (x86)"] {
             let root = bottle.driveC.appendingPathComponent(folderName, isDirectory: true)
-            guard ProgramScanner.isRealDirectory(root) else { continue }
+            guard ProgramScanner.isRealDirectory(root),
+                  ProgramScanner.isOnDriveC(root, bottle: bottle) else { continue }
+            var budget = ProgramScanner.maxEntriesWalked
             let topLevel = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
-            for entry in topLevel.sorted() {
+            for entry in topLevel.sorted().prefix(ProgramScanner.maxEntriesWalked) {
                 let url = root.appendingPathComponent(entry)
                 if ProgramScanner.isRealDirectory(url) {
                     if ProgramScanner.ignoredProgramFilesFolders.contains(entry.lowercased()) { continue }
                     // url is at depth 1; files inside it are at depth 2.
-                    ProgramScanner.walk(url, depth: 2, maxDepth: ProgramScanner.programFilesMaxDepth) { file in
+                    ProgramScanner.walk(url, depth: 2, maxDepth: ProgramScanner.programFilesMaxDepth,
+                                        budget: &budget) { file in
                         if let program = ProgramScanner.programFile(file, mapper: mapper) {
                             result.append(program)
                         }
                     }
-                } else if let program = ProgramScanner.programFile(url, mapper: mapper) {
+                } else if ProgramScanner.isPlainFile(url), let program = ProgramScanner.programFile(url, mapper: mapper) {
                     result.append(program)
                 }
             }
@@ -176,21 +202,38 @@ public struct ProgramScanner: Sendable {
 
     // MARK: - File system helpers
 
-    /// Calls `visit` for every non-directory entry in `directory` (files at `depth`) and recurses
-    /// into real (non-symlinked) subdirectories while `depth < maxDepth`. Symlinked folders are
-    /// never followed: Wine links users' Documents/Desktop to the Mac home folder.
-    static func walk(_ directory: URL, depth: Int, maxDepth: Int, visit: (URL) -> Void) {
+    /// Calls `visit` for every regular file (not a link, FIFO or device) in `directory` (files at
+    /// `depth`) and recurses into real (non-symlinked) subdirectories while `depth < maxDepth`.
+    /// Symlinked folders are never followed: Wine links users' Documents/Desktop to the Mac home
+    /// folder. Stops once `budget` entries have been looked at.
+    static func walk(_ directory: URL, depth: Int, maxDepth: Int, budget: inout Int, visit: (URL) -> Void) {
+        guard budget > 0 else { return }
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         for entry in entries.sorted() {
+            budget -= 1
+            guard budget >= 0 else { return }
             let url = directory.appendingPathComponent(entry)
             if isRealDirectory(url) {
                 if depth < maxDepth {
-                    walk(url, depth: depth + 1, maxDepth: maxDepth, visit: visit)
+                    walk(url, depth: depth + 1, maxDepth: maxDepth, budget: &budget, visit: visit)
                 }
-            } else if !isSymlinkedDirectory(url) {
+            } else if isPlainFile(url) {
                 visit(url)
             }
         }
+    }
+
+    /// Unlimited-budget variant of `walk` (tests).
+    static func walk(_ directory: URL, depth: Int, maxDepth: Int, visit: (URL) -> Void) {
+        var budget = maxEntriesWalked
+        walk(directory, depth: depth, maxDepth: maxDepth, budget: &budget, visit: visit)
+    }
+
+    /// A regular file itself (lstat: not a link, folder, FIFO, device or socket).
+    static func isPlainFile(_ url: URL) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        return (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
     }
 
     static func isSymlink(_ url: URL) -> Bool {
@@ -210,10 +253,11 @@ public struct ProgramScanner: Sendable {
         return isDirectory.boolValue
     }
 
-    /// Exists and is not a directory (symlinks to files are allowed).
+    /// A regular file, following links (a link to a file inside drive_c is fine; callers check
+    /// where it leads with `isOnDriveC`). FIFOs and devices are not regular files.
     static func isRegularFile(_ url: URL) -> Bool {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return false }
-        return !isDirectory.boolValue
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return false }
+        return (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
     }
 }

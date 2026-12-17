@@ -95,7 +95,9 @@ public struct RuntimeCatalog: Sendable {
                 guard let assetName = asset.name,
                       let parsed = parseAssetName(assetName),
                       let urlString = asset.browserDownloadURL,
-                      let url = URL(string: urlString) else { continue }
+                      let url = URL(string: urlString),
+                      // Only HTTPS downloads are ever offered (Downloader refuses the rest anyway).
+                      url.scheme?.lowercased() == "https" else { continue }
                 let id = "wine-\(parsed.channel)-\(parsed.version)"
                 if !seen.insert(id).inserted { continue }
                 collected.append(RuntimeRelease(

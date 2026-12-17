@@ -104,7 +104,7 @@ public struct Recipe: Codable, Hashable, Identifiable, Sendable {
             throw DecanterError.invalidFile("recipe needs an id and a name")
         }
         if let installer = installer {
-            guard installer.url.scheme?.lowercased() == "https" else {
+            guard Recipe.isAllowedInstallerURL(installer.url) else {
                 throw DecanterError.invalidFile("recipe \(id): installer must be downloaded over HTTPS")
             }
             guard Recipe.isSafeFileName(installer.fileName) else {
@@ -122,6 +122,12 @@ public struct Recipe: Codable, Hashable, Identifiable, Sendable {
         }
     }
 
+    /// Installers are only ever downloaded over HTTPS from a named host (no http:, file:, ftp:…).
+    public static func isAllowedInstallerURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty else { return false }
+        return true
+    }
+
     /// A single path component (no separators, not hidden) ending in .exe or .msi.
     static func isSafeFileName(_ name: String) -> Bool {
         guard !name.isEmpty, name.count <= 128, !name.hasPrefix("."),
@@ -133,9 +139,15 @@ public struct Recipe: Codable, Hashable, Identifiable, Sendable {
     /// All bundled recipes (compiled in, see `BundledRecipes`), sorted by name. Never throws;
     /// skips entries that do not decode or validate. Does not touch `Bundle.module`.
     public static func bundled() -> [Recipe] {
+        return bundled(from: BundledRecipes.json)
+    }
+
+    /// Decodes and validates each JSON text; drops the ones that fail (including any whose
+    /// installer is not HTTPS) and duplicate ids. Sorted by name, then id.
+    static func bundled(from texts: [String]) -> [Recipe] {
         var seen = Set<String>()
         var recipes: [Recipe] = []
-        for json in BundledRecipes.json {
+        for json in texts {
             guard let recipe = try? decode(Data(json.utf8)), !seen.contains(recipe.id) else { continue }
             seen.insert(recipe.id)
             recipes.append(recipe)

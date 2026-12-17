@@ -262,7 +262,12 @@ final class AppModel: ObservableObject {
     func createBottle(name: String, runtimeID: String?, settings: BottleSettings,
                       recipe: Recipe?, completion: @escaping @MainActor (Bool) -> Void) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bottleSettings: BottleSettings = recipe?.settings ?? settings
+        var bottleSettings: BottleSettings = recipe?.settings ?? settings
+        // The security choices made in the sheet win over a recipe's settings.
+        bottleSettings.isolation = settings.isolation
+        bottleSettings.networkAccess = settings.networkAccess
+        bottleSettings.sharedFolders = settings.sharedFolders
+        bottleSettings.clipboardAccess = settings.clipboardAccess
         let created: Bottle
         do {
             created = try store.create(name: trimmed, runtimeID: runtimeID, settings: bottleSettings)
@@ -339,10 +344,16 @@ final class AppModel: ObservableObject {
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         setActivity("Duplicating…", for: bottle.id)
         let store = self.store
+        let launcher = self.launcher
         Task {
             do {
-                let copy = try await Task.detached(priority: .userInitiated) {
-                    try store.duplicate(bottle, as: name)
+                // Stop the bottle first: running programs could change the prefix while it is copied.
+                try? await launcher.killAll(in: bottle)
+                self.runningCounts[bottle.id] = 0
+                let copy = try await Task.detached(priority: .userInitiated) { () throws -> Bottle in
+                    let copy = try store.duplicate(bottle, as: name)
+                    try launcher.sealIfNeeded(copy)
+                    return copy
                 }.value
                 self.setActivity(nil, for: bottle.id)
                 self.reloadBottles()
@@ -381,9 +392,15 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([bottle.url])
     }
 
+    /// Shows drive C: in a Finder window. Never `NSWorkspace.open`: a program in the bottle can
+    /// swap drive_c for a link to an app bundle it wrote, and LaunchServices would launch that app
+    /// outside the sandbox. The prefix is sealed first (a link there is replaced), and the folder is
+    /// only revealed when it is a real folder.
     func openDriveC(_ bottle: Bottle) {
-        if FileManager.default.fileExists(atPath: bottle.driveC.path) {
-            NSWorkspace.shared.open(bottle.driveC)
+        try? launcher.sealIfNeeded(bottle)
+        let driveC = bottle.driveC
+        if SafePath.isRealDirectory(driveC) && SafePath.isRealDirectory(bottle.prefixURL) {
+            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: driveC.path)
         } else {
             NSWorkspace.shared.activateFileViewerSelecting([bottle.url])
         }
@@ -402,8 +419,11 @@ final class AppModel: ObservableObject {
     }
 
     /// Saves settings and runtime choice, then re-applies registry settings when the prefix exists.
+    /// When the isolation level changed, running programs are stopped (they keep the level they
+    /// were started with) and the prefix is sealed, or for `.open` drive Z: is restored.
     func saveSettings(_ settings: BottleSettings, runtimeID: String?, for bottleID: UUID) {
         guard var bottle = self.bottle(id: bottleID) else { return }
+        let previous = bottle.settings
         bottle.settings = settings
         bottle.runtimeID = runtimeID
         do {
@@ -413,11 +433,32 @@ final class AppModel: ObservableObject {
             return
         }
         replace(bottle)
+        let isolationChanged = previous.isolation != settings.isolation
+        if isolationChanged {
+            // A Mac shortcut keeps the isolation it was made with (a sealed or open bottle's
+            // shortcut runs Wine without the sandbox): remove the bottle's shortcuts.
+            let removed = ShortcutBuilder.removeShortcuts(forBottleID: bottle.id)
+            if !removed.isEmpty {
+                show(title: "Mac shortcuts removed",
+                     message: "The isolation of “\(bottle.name)” changed, so its \(removed.count) Mac shortcut(s) in ~/Applications/Decanter were removed. Create them again from the Programs list.")
+            }
+        }
         guard bottle.isInitialized else { return }
-        setActivity("Applying settings…", for: bottle.id)
+        setActivity(isolationChanged ? "Applying isolation…" : "Applying settings…", for: bottle.id)
         let launcher = self.launcher
         let saved = bottle
         Task {
+            if isolationChanged {
+                try? await launcher.killAll(in: saved)
+                self.runningCounts[saved.id] = 0
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try AppModel.applyIsolationLevel(to: saved, launcher: launcher)
+                    }.value
+                } catch {
+                    self.show(error, title: "Could not change the isolation of “\(saved.name)”")
+                }
+            }
             do {
                 try await launcher.applySettings(saved)
                 self.setActivity(nil, for: saved.id)
@@ -425,6 +466,7 @@ final class AppModel: ObservableObject {
                 self.setActivity(nil, for: saved.id)
                 self.show(error, title: "Settings were saved but could not be applied")
             }
+            self.objectWillChange.send()
         }
     }
 
@@ -442,84 +484,67 @@ final class AppModel: ObservableObject {
         return "\(cleaned) \(n)"
     }
 
-    // MARK: - Isolation from Mac files
+    // MARK: - Isolation
 
-    private func zDriveLink(_ bottle: Bottle) -> URL {
-        bottle.prefixURL.appendingPathComponent("dosdevices", isDirectory: true)
-            .appendingPathComponent("z:")
-    }
+    /// Result of "Check isolation" for one bottle.
+    struct IsolationCheck: Sendable {
+        var level: IsolationLevel
+        /// nil when the prefix has not been set up yet.
+        var prefixProblems: [String]?
+        var sandboxAvailable: Bool
+        var checked: Date
 
-    /// True when the item exists itself (symlinks are not followed).
-    private func itemExists(_ url: URL) -> Bool {
-        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
-    }
-
-    /// True when the bottle no longer exposes the Mac's file system as drive Z:.
-    func isIsolated(_ bottle: Bottle) -> Bool {
-        bottle.isInitialized && !itemExists(zDriveLink(bottle))
-    }
-
-    /// Removes the Z: drive (the whole Mac disk) and replaces the links from the Windows user
-    /// folders (Desktop, Documents, Downloads, …) to the Mac home folder with plain folders.
-    /// Also stops Wine from re-creating them on a prefix update. This limits what Windows
-    /// programs see through normal Windows paths; it is not a security sandbox.
-    func setIsolated(_ isolated: Bool, for bottle: Bottle) {
-        guard bottle.isInitialized else { return }
-        let launcher = self.launcher
-        let zLink = zDriveLink(bottle)
-        let prefix = bottle.prefixURL
-        setActivity(isolated ? "Isolating from Mac files…" : "Restoring Mac file access…", for: bottle.id)
-        Task {
-            try? await launcher.killAll(in: bottle)
-            self.runningCounts[bottle.id] = 0
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try AppModel.applyIsolation(isolated, prefix: prefix, zLink: zLink)
-                }.value
-            } catch {
-                self.show(error, title: "Could not change file access for “\(bottle.name)”")
+        /// Everything that keeps the bottle from being contained as its level promises.
+        var problems: [String] {
+            var result: [String] = []
+            switch level {
+            case .open:
+                result.append("The bottle is open: its programs can read and change your Mac’s files.")
+            case .sealed:
+                result.append("The bottle is sealed but not sandboxed by macOS.")
+            case .sandboxed:
+                if !sandboxAvailable {
+                    result.append("The macOS sandbox (/usr/bin/sandbox-exec) is not available on this Mac.")
+                }
             }
-            self.setActivity(nil, for: bottle.id)
-            self.objectWillChange.send()
+            if level != .open, let prefixProblems {
+                result.append(contentsOf: prefixProblems)
+            }
+            return result
         }
     }
 
-    nonisolated static func applyIsolation(_ isolated: Bool, prefix: URL, zLink: URL) throws {
+    /// Audits the bottle's prefix (off the main thread).
+    func checkIsolation(_ bottle: Bottle) async -> IsolationCheck {
+        let prefix = bottle.prefixURL
+        let level = bottle.settings.isolation
+        let problems: [String]? = await Task.detached(priority: .userInitiated) { () -> [String]? in
+            guard FileManager.default.fileExists(atPath: prefix.path) else { return nil }
+            return PrefixSealer.audit(prefix: prefix)
+        }.value
+        return IsolationCheck(level: level, prefixProblems: problems,
+                              sandboxAvailable: SandboxProfile.isSupported, checked: Date())
+    }
+
+    /// Seals the prefix for `.sandboxed` / `.sealed`; for `.open` re-creates drive Z: (→ "/") and
+    /// lets Wine's next prefix update re-create the links to the Mac folders, as stock Wine has it.
+    nonisolated static func applyIsolationLevel(to bottle: Bottle, launcher: WineLauncher) throws {
         let fm = FileManager.default
+        let prefix = bottle.prefixURL
+        guard fm.fileExists(atPath: prefix.path) else { return }
+        if bottle.settings.isolation != .open {
+            try launcher.sealIfNeeded(bottle)
+            return
+        }
+        let dosdevices = prefix.appendingPathComponent("dosdevices", isDirectory: true)
+        let zLink = dosdevices.appendingPathComponent("z:")
+        if fm.fileExists(atPath: dosdevices.path), (try? fm.attributesOfItem(atPath: zLink.path)) == nil {
+            try fm.createSymbolicLink(atPath: zLink.path, withDestinationPath: "/")
+        }
         let flag = prefix.appendingPathComponent(".update-timestamp")
-        if isolated {
-            if (try? fm.attributesOfItem(atPath: zLink.path)) != nil {
-                try fm.removeItem(at: zLink)
-            }
-            let users = prefix.appendingPathComponent("drive_c/users", isDirectory: true)
-            let userDirs = (try? fm.contentsOfDirectory(atPath: users.path)) ?? []
-            let prefixPath = prefix.resolvingSymlinksInPath().path
-            for user in userDirs {
-                let userDir = users.appendingPathComponent(user, isDirectory: true)
-                let entries = (try? fm.contentsOfDirectory(atPath: userDir.path)) ?? []
-                for entry in entries {
-                    let item = userDir.appendingPathComponent(entry)
-                    guard let destination = try? fm.destinationOfSymbolicLink(atPath: item.path) else {
-                        continue
-                    }
-                    let target = URL(fileURLWithPath: destination, relativeTo: userDir)
-                        .standardizedFileURL.resolvingSymlinksInPath().path
-                    if target == prefixPath || target.hasPrefix(prefixPath + "/") { continue }
-                    try fm.removeItem(at: item)
-                    try fm.createDirectory(at: item, withIntermediateDirectories: true)
-                }
-            }
-            // Wine skips its prefix update (which would re-create the links) when this says "disable".
-            try Data("disable\n".utf8).write(to: flag, options: .atomic)
-        } else {
-            if (try? fm.attributesOfItem(atPath: zLink.path)) == nil {
-                try fm.createDirectory(at: zLink.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.createSymbolicLink(atPath: zLink.path, withDestinationPath: "/")
-            }
-            if let data = try? Data(contentsOf: flag),
-               String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "disable" {
-                try? fm.removeItem(at: flag)
-            }
+        if let data = try? Data(contentsOf: flag),
+           String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "disable" {
+            try? fm.removeItem(at: flag)
         }
     }
 
@@ -580,7 +605,7 @@ final class AppModel: ObservableObject {
         return size >= 0
     }
 
-    /// Runs a file from outside the bottle. In an isolated bottle WineLauncher first copies it
+    /// Runs a file from outside the bottle. In a sealed or sandboxed bottle WineLauncher first copies it
     /// into C:\users\Public\Downloads\Decanter, because Wine cannot see the Mac disk there.
     private func launchExternal(_ url: URL, in bottle: Bottle) {
         launch(program: url.path, arguments: [], environment: [:], in: bottle,
@@ -593,7 +618,9 @@ final class AppModel: ObservableObject {
     }
 
     func launch(_ discovered: DiscoveredProgram, in bottle: Bottle) {
-        launch(program: discovered.hostURL.path, arguments: [], environment: [:], in: bottle,
+        // By its Windows path: re-resolved after sealing and required to stay on drive C:, never
+        // a cached Mac path (which a shortcut in the bottle could have pointed anywhere).
+        launch(program: discovered.windowsPath, arguments: [], environment: [:], in: bottle,
                displayName: discovered.name)
     }
 

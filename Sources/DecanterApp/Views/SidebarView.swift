@@ -94,6 +94,7 @@ private struct BottleRow: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 4)
+            IsolationShield(level: bottle.settings.isolation)
             if model.bottleActivity[bottle.id] != nil {
                 ProgressView()
                     .controlSize(.small)

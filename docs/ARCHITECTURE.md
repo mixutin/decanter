@@ -330,8 +330,9 @@ public struct Winetricks: Sendable {
     public init(paths: DecanterPaths = .default, launcher: WineLauncher)
     /// Homebrew `winetricks` on PATH or /opt/homebrew/bin, /usr/local/bin; else paths.toolsRoot/winetricks.
     public func locate() -> URL?
-    /// Downloads https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks to
-    /// toolsRoot/winetricks and chmods 755. Returns it.
+    /// Downloads the pinned https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks,
+    /// verifies its SHA-256, stores it as toolsRoot/winetricks-20260125 (755). Returns it.
+    /// (See "Security and isolation".)
     public func installScript() async throws -> URL
     /// Runs `winetricks -q <verbs>` with the bottle's environment plus WINE=<wineBinary>,
     /// WINESERVER=<wineserverBinary>, PATH = runtime bin : /opt/homebrew/bin : /usr/local/bin :
@@ -406,6 +407,185 @@ installer they downloaded), `notepad-plus-plus`
 (`https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.1/npp.8.7.1.Installer.x64.exe`,
 args ["/S"], launchPath `C:\Program Files\Notepad++\notepad++.exe`). No sha256 (vendors rotate them).
 
+## Security and isolation
+
+Goal: Windows programs run in a bottle, including malware, must not be able to modify, persist on,
+or read private data from the Mac outside that bottle. Stock Wine is not a boundary (Z: maps "/",
+the user folders link to ~/Desktop etc., winemenubuilder writes into ~/Applications, Windows code
+can make raw syscalls), so Decanter adds containment. SECURITY.md describes the user-facing
+guarantees and residual risks; this section is the contract.
+
+### Model (Models/BottleSettings.swift)
+
+```swift
+public enum IsolationLevel: String, Codable, CaseIterable, Sendable {
+    case sandboxed   // DEFAULT for new and existing bottles: sealed prefix + sandbox-exec
+    case sealed      // sealed prefix, no OS sandbox (compatibility fallback; UI/CLI warn)
+    case open        // stock Wine (Z: drive, real folder links); UI/CLI show a strong warning
+    public var displayName: String { get }
+    public var summary: String { get }
+}
+// in BottleSettings (tolerant decoding: missing or unknown values → defaults; unknown isolation → .sandboxed)
+public var isolation: IsolationLevel = .sandboxed
+public var networkAccess: Bool = true       // enforced only when sandboxed
+public var sharedFolders: [String] = []     // absolute host paths the bottle may READ (never write)
+public var clipboardAccess: Bool = true     // false: pasteboard Mach service denied (sandboxed only)
+```
+
+### Security/
+
+```swift
+public enum SafePath {
+    /// Standardized, symlinks resolved (/tmp → /private/tmp style canonicalization). Decides only.
+    public static func resolved(_ url: URL) -> URL
+    /// Component-wise prefix compare of resolved paths (not string hasPrefix).
+    public static func isInside(_ url: URL, root: URL) -> Bool
+    /// Descriptor walk from root with openat(O_DIRECTORY|O_NOFOLLOW); repair: creates missing
+    /// folders and replaces links by real folders. Caller closes the fd.
+    public static func openDirectory(_ url: URL, inside root: URL, repair: Bool) throws -> Int32
+    public static func ensureRealDirectory(_ url: URL, inside root: URL) throws
+    /// Source: regular file only (O_NOFOLLOW|O_NONBLOCK + fstat). Written with
+    /// openat(O_CREAT|O_EXCL|O_NOFOLLOW) under a random name in the folder fd, then renameat.
+    public static func replaceItem(at: URL, withCopyOf: URL, inside root: URL, mode: mode_t = 0o644) throws
+    public static func removeItem(_ url: URL, inside root: URL)       // unlinkat-based, never follows
+    public static func readRegularFile(_ url: URL, maxBytes: Int, followLinks: Bool = false) throws -> Data
+    public static func copyTree(from: URL, to: URL) throws          // links copied as links, FIFOs skipped
+    public static func removeIfSymlink(_ url: URL)
+}
+
+public enum PrefixSealer {
+    /// drive_c, drive_c/users and dosdevices must be real folders (any link there is replaced);
+    /// removes every dosdevices link pointing outside the prefix (by its text or resolved), keeps
+    /// c: as ../drive_c; replaces every link under drive_c/users (depth ≤ 6) pointing outside with
+    /// an empty real dir. All changes through folder fds. Idempotent. Never touches the registry.
+    public static func seal(prefix: URL) throws -> [String]
+    /// Problems `seal` would fix; [] = sealed. Texts are passed through TextSanitizer.
+    public static func audit(prefix: URL) -> [String]
+}
+
+public enum SharedFolderPolicy {   // app, CLI and SandboxProfile
+    /// refused: "/", home or an ancestor of it, Decanter's data root (or inside / above it);
+    /// needsConfirmation: ~/Library, ~/.ssh, ~/.gnupg, ~/.aws, …; otherwise allowed.
+    public static func verdict(for path: String, home: URL, dataRoot: URL?) -> Verdict
+}
+
+public struct SandboxProfile: Sendable {
+    public static var isSupported: Bool   // macOS with an executable /usr/bin/sandbox-exec
+    /// Deterministic SBPL text. Every path canonicalized with SafePath.resolved, quoted with quote().
+    public static func make(bottle: Bottle, runtime: WineRuntime, home: URL,
+                            extraReadable: [URL] = [], extraWritable: [URL] = [],
+                            extraExecutable: [URL] = [], uid: UInt32? = nil) -> String
+    /// /private/tmp/.wine-<uid>/server-<st_dev hex>-<st_ino hex> of the prefix (Wine's format).
+    public static func wineServerDirectory(prefix: URL, uid: UInt32) -> String?
+    /// SBPL string literal: double quotes, backslash and quote escaped, control chars dropped.
+    public static func quote(_ path: String) -> String
+}
+```
+
+Profile (allow-default base for compatibility, then denies; later rules win):
+
+```
+(version 1)(allow default)
+(deny file-write*)
+(allow file-write* (subpath <prefix>) (subpath "/private/tmp") (subpath "/private/var/folders")
+                   (literal "/dev/null") … (subpath "/dev/fd") + extraWritable)
+(deny file-write* (subpath "/private/tmp/.wine-<uid>"))         ; every bottle's wineserver lives here
+(allow file-write* (subpath "/private/tmp/.wine-<uid>/server-<dev>-<ino>"))   ; this bottle's only
+(deny file-link)                                                 ; no hard links to home files
+(deny file-read-data <home> <home via /System/Volumes/Data> <home, any letter case> (subpath "/Volumes"))
+(deny file-read-xattr … same …)
+(allow file-read-data / file-read-xattr (literal <home>) (subpath <runtime.root>) (subpath <prefix>)
+                      (subpath <home>/Library/Fonts) + usable sharedFolders + extraReadable)
+(deny process-exec (subpath <prefix>) (subpath "/private/tmp") (subpath "/private/var/folders") (subpath <home>) (subpath "/Volumes"))
+(allow process-exec (subpath <runtime.root>) + (literal extraExecutable))
+(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl") …)
+(deny job-creation) (deny lsopen) (deny appleevent-send) (deny hid-control)
+(deny mach-lookup screencapture/replayd, sharedfilelistd*, backgroundtaskmanagement*)
+(deny mach-lookup (global-name "com.apple.pasteboard.1"))       ; when !clipboardAccess
+(deny user-preference-write) (deny user-preference-read) (allow user-preference-read <global domains>)
+(deny network-outbound (remote unix-socket (path-regex #"^/")))
+(allow network-outbound (remote unix-socket (path-literal syslog | <server dir>/socket [| mDNSResponder when network on])))
+; when !networkAccess:
+(deny network-outbound (remote ip "*:*")) (deny network-inbound (local ip "*:*")) (deny network-bind (local ip "*:*"))
+(deny file-read-metadata (subpath "/net") …) (deny mach-lookup nsurlsessiond*)
+```
+
+The writable set is the prefix, **not** the bottle directory: `bottle.json` (which holds the
+isolation level) lives there and must not be editable from inside. file-read-metadata stays
+allowed (Wine needs stat/realpath everywhere). Signals and process-info are NOT restricted:
+wineserver signals clients that run in other sandbox instances of the same bottle.
+
+### Enforcement points
+
+* Profile file: `<paths.root>/Sandbox/<bottle id>.sb`, written by Decanter right before each launch
+  (0644), never inside the bottle directory, so a sandboxed process cannot modify it.
+* `WineLauncher.isolatedSpec(_ spec:bottle:runtime:) throws -> ProcessSpec`: for `.sandboxed` on a
+  supported host creates `/private/tmp/.wine-<uid>` (0700), writes the profile and returns
+  `/usr/bin/sandbox-exec -f <profile> <executable> <arguments…>` (environment and currentDirectory
+  kept; DYLD_* re-passed via /usr/bin/env because macOS strips them for protected binaries;
+  `spec.executable` is readable and executable); otherwise returns the spec unchanged (Linux tests,
+  `.sealed`, `.open`). EVERY Wine process Decanter starts goes through it: wineboot, reg, launch,
+  runAndWait, openTool, killAll (`wineserver -k`), winetricks, Mac shortcuts.
+* Environment: for isolation != .open the child environment starts from an allow-list of
+  Decanter's own (`WineEnvironment.baseEnvironment(for:)`: PATH, HOME, USER, LANG, LC_*, TMPDIR,
+  TERM, WINE*, MTL_*, DXVK_*, …), never SSH_AUTH_SOCK or tokens. Same for winetricks.
+* For isolation != .open: `WineEnvironment` adds `winemenubuilder.exe=d` to WINEDLLOVERRIDES
+  (sorted by key, cannot be re-enabled by custom variables), and `PrefixSealer.seal` runs after
+  `wineboot --init` and before every launch (`WineLauncher.sealIfNeeded`).
+* Decanter itself is not sandboxed, so every place it writes into, reads from or deletes in a
+  prefix goes through descriptor-based SafePath code: program staging into
+  `C:\users\Public\Downloads\Decanter`, RecipeRunner installer downloads, winetricks staging and
+  cache, PrefixSealer, bottle duplication (`copyTree`), .lnk / PE reading (`readRegularFile`).
+* Staging (`WineLauncher.stagedProgramURL(_:in:chosenByUser:)`): only files the user picked from
+  outside the bottle (Mac paths: file picker, drag and drop, CLI argument) are copied in. Windows
+  paths (discovered programs — launched by Windows path, never a cached Mac path — pins, recipes)
+  must resolve inside drive_c; anything else is refused. ProgramScanner lists only programs whose
+  resolved path is inside drive_c, visits only regular files and caps the entries it walks.
+* Shared folders are readable in the sandbox but NOT mapped as drives; programs reach them only if
+  the user stages files into the bottle.
+* Switching a bottle to `.open` (app or CLI) re-creates `dosdevices/z:` → `/`; switching to
+  sealed/sandboxed seals immediately. Running processes keep the level they started with (the app
+  stops them when the level changes). Mac shortcuts of the bottle in ~/Applications/Decanter are
+  deleted when its level changes (`ShortcutBuilder.removeShortcuts`).
+* Output: `ProcessRunner.run` keeps the last 1 MiB; `spawn` drains the child's output through a
+  pipe into a log capped at 32 MiB (the CLI, which exits right away, hands the log descriptor to
+  the child instead). The CLI passes everything that comes from a bottle through `TextSanitizer`.
+* The app never `NSWorkspace.open`s a path inside a prefix (drive C: is revealed in a Finder
+  viewer after sealing).
+
+### Downloads
+
+* `Downloader` accepts only `https` (and `file://` for local test files), and refuses redirects to
+  anything else (`DecanterError.downloadFailed("insecure URL…")`).
+* `RuntimeCatalog` emits only https URLs; `Recipe.bundled()` drops recipes whose installer URL is
+  not https.
+* `RuntimeInstaller` lists the archive first (`tar -tf`) and rejects absolute or `..` entries;
+  after extraction it rejects (deleting the staging dir, `.invalidFile`) any symlink resolving
+  outside the extraction directory; GNU tar gets `--no-same-owner`. Quarantine is removed only
+  from the verified, installed runtime directory.
+* Winetricks: pinned script
+  `https://raw.githubusercontent.com/Winetricks/winetricks/20260125/src/winetricks`, SHA-256
+  `431f82fc74000e6c864409f1d8fb495d696c03928808e3e8acffc45179312a7b`, stored as
+  `toolsRoot/winetricks-20260125` (a Homebrew winetricks on PATH may still be preferred). Runs
+  through `isolatedSpec` with `XDG_CACHE_HOME` and `W_CACHE` = `<prefix>/.decanter-cache`
+  (created with SafePath.ensureRealDirectory), since the home cache is not writable in the sandbox.
+
+### User interface
+
+* CLI: `bottles create … [--isolation sandboxed|sealed|open] [--no-network] [--yes]`;
+  `bottles set <name> isolation=… network=on|off share+=PATH share-=PATH [--yes]` (PATH absolute
+  and existing; "/" refused); choosing `open` prints a strong warning and needs `--yes` when stdin
+  is not a TTY, y/N confirmation otherwise; `bottles info` shows Isolation, Network, Shared folders
+  and the `PrefixSealer.audit` result; `bottles verify <name>` prints the audit and sandbox-exec
+  availability and exits 1 on any problem (including sealed/open levels); `run` warns for open
+  bottles; `bottles list` has an isolation column.
+* App: the bottle Settings form starts with a "Security" section (radio rows for each level with
+  its summary, confirmation alert for `.open`, network toggle, read-only shared folders added via
+  NSOpenPanel, "Check Isolation" showing the audit). Sidebar rows show a shield
+  (`checkmark.shield` sandboxed, `shield` sealed, orange `exclamationmark.shield` open) with help
+  text. The new-bottle sheet defaults to sandboxed and asks before creating an open bottle; its
+  security choices override a recipe's settings.
+
 ## CLI (`decanter`)
 
 Hand-rolled parser; `decanter help` / `--help` / no args prints usage; unknown command → usage on
@@ -424,10 +604,16 @@ decanter runtimes remove <runtime-id>    managed: uninstall; custom: drop from p
 decanter bottles [list]
 decanter bottles create <name> [--runtime ID] [--windows win10] [--arch win64|win32 (win32: not on macOS)]
                                          [--graphics wined3d|dxvk|d3dmetal] [--no-init]
+                                         [--isolation sandboxed|sealed|open] [--no-network] [--yes]
 decanter bottles delete <name> [--yes]   asks y/N on a TTY unless --yes
-decanter bottles info <name>             settings, paths, pinned programs
-decanter bottles set <name> key=value…   keys: windows, arch, graphics, esync, msync, retina,
-                                         hud, dxvk-async, debug, env.NAME, dll.NAME, runtime
+decanter bottles info <name>             settings, security (isolation, network, shared folders,
+                                         prefix audit), paths, pinned programs
+decanter bottles verify <name>           isolation audit + sandbox-exec availability; exit 1 on problems
+decanter bottles set <name> key=value… [--yes]
+                                         keys: windows, arch, graphics, esync, msync, retina,
+                                         hud, dxvk-async, debug, env.NAME, dll.NAME, runtime,
+                                         isolation=sandboxed|sealed|open, network=on|off,
+                                         share+=PATH, share-=PATH
 decanter bottles rename <name> <new>
 decanter bottles duplicate <name> <new>
 decanter run <bottle> <program> [--wait] [-- args…]

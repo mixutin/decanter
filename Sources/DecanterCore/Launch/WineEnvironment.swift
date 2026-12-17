@@ -13,8 +13,40 @@ public enum WineEnvironment {
     static let dxvkOverrideKey = "d3d9,d3d10core,d3d11,dxgi"
     /// DLL override key used for D3DMetal.
     static let d3dmetalOverrideKey = "dxgi,d3d11,d3d12"
+    /// Disables winemenubuilder, which otherwise writes Mac app bundles and file associations
+    /// for Windows programs into ~/Applications and ~/Library (outside the bottle).
+    static let menubuilderOverrideKey = "winemenubuilder.exe"
+    static let menubuilderOverrideEntry = "winemenubuilder.exe=d"
 
-    /// `base` (normally ProcessInfo.processInfo.environment) + Wine variables, then
+    /// Exact variable names passed on from Decanter's own environment to bottles that are not
+    /// `.open`.
+    static let inheritedVariableNames: Set<String> = [
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TERM", "DISPLAY",
+        "__CF_USER_TEXT_ENCODING", "DYLD_FALLBACK_LIBRARY_PATH",
+    ]
+    /// Name prefixes passed on as well (locale, Wine / graphics tuning).
+    static let inheritedVariablePrefixes = ["LC_", "WINE", "MTL_", "DXVK_", "MVK_"]
+
+    /// The environment a bottle's processes start from. `.open` bottles get Decanter's whole
+    /// environment (stock behaviour). Every other bottle gets only an allow-list
+    /// (`inheritedVariableNames` / `inheritedVariablePrefixes`): when the CLI runs from a
+    /// terminal, its environment holds things like SSH_AUTH_SOCK, GITHUB_TOKEN or AWS keys that a
+    /// Windows program could otherwise read and send out.
+    public static func baseEnvironment(for bottle: Bottle,
+                                       from environment: [String: String] = ProcessInfo.processInfo.environment)
+        -> [String: String] {
+        guard bottle.settings.isolation != .open else { return environment }
+        return filteredBase(environment)
+    }
+
+    /// Pure: the allow-listed part of `environment`.
+    public static func filteredBase(_ environment: [String: String]) -> [String: String] {
+        environment.filter { key, _ in
+            inheritedVariableNames.contains(key) || inheritedVariablePrefixes.contains { key.hasPrefix($0) }
+        }
+    }
+
+    /// `base` (normally `baseEnvironment(for:)`) + Wine variables, then
     /// settings.environment, then `extra` (later wins).
     ///
     /// Variables that Decanter controls (WINEARCH, WINEMSYNC, WINEESYNC, MTL_HUD_ENABLED,
@@ -95,12 +127,31 @@ public enum WineEnvironment {
         for (key, value) in extra {
             env[key] = value
         }
+        if settings.isolation != .open {
+            // Custom environment variables must not switch winemenubuilder back on.
+            env["WINEDLLOVERRIDES"] = enforcingMenubuilderOff(env["WINEDLLOVERRIDES"])
+        }
         return env
     }
 
+    /// `value` with every entry that mentions winemenubuilder (other than the disabling one)
+    /// removed and "winemenubuilder.exe=d" appended when it is not already there.
+    static func enforcingMenubuilderOff(_ value: String?) -> String {
+        guard let value = value, !value.isEmpty else { return menubuilderOverrideEntry }
+        let entries = value.split(separator: ";", omittingEmptySubsequences: true).map(String.init)
+        var kept = entries.filter { entry in
+            entry == menubuilderOverrideEntry || !entry.lowercased().contains("winemenubuilder")
+        }
+        if !kept.contains(menubuilderOverrideEntry) {
+            kept.append(menubuilderOverrideEntry)
+        }
+        return kept.joined(separator: ";")
+    }
+
     /// WINEDLLOVERRIDES value: the graphics backend's entry (dxvk / d3dmetal) plus
-    /// settings.dllOverrides (which win on identical keys), as "key=value" entries sorted by key
-    /// and joined by ";". nil when there is nothing to override.
+    /// settings.dllOverrides (which win on identical keys), plus "winemenubuilder.exe=d" when the
+    /// bottle is not `.open` (wins over everything), as "key=value" entries sorted by key and
+    /// joined by ";". nil when there is nothing to override.
     public static func dllOverridesValue(for settings: BottleSettings) -> String? {
         var entries: [String: String] = [:]
         switch settings.graphics {
@@ -113,6 +164,9 @@ public enum WineEnvironment {
         }
         for (key, value) in settings.dllOverrides {
             entries[key] = value
+        }
+        if settings.isolation != .open {
+            entries[menubuilderOverrideKey] = "d"
         }
         if entries.isEmpty { return nil }
         return entries.keys.sorted()

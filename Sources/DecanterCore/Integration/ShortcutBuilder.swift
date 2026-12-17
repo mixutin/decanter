@@ -91,36 +91,44 @@ public struct ShortcutBuilder: Sendable {
             throw DecanterError.unsupported("“\(name)” is not a valid shortcut name")
         }
 
+        // Seal first (no drive Z:, no links to Mac folders) so the Windows path below is mapped
+        // through the bottle's own drives only.
+        try launcher.sealIfNeeded(bottle)
         let mapper = PathMapper(prefix: bottle.prefixURL)
         let resolvedURL: URL
+        let chosenByUser: Bool
         if let mapped = mapper.hostURL(forWindowsPath: program.windowsPath) {
             resolvedURL = mapped
+            chosenByUser = false
         } else if program.windowsPath.hasPrefix("/") {
             resolvedURL = URL(fileURLWithPath: program.windowsPath)
+            chosenByUser = true
         } else {
             throw DecanterError.programNotFound(program.windowsPath)
         }
         guard FileManager.default.fileExists(atPath: resolvedURL.path) else {
             throw DecanterError.programNotFound(program.windowsPath)
         }
-        // A file outside drive_c in a bottle without drive Z: is copied into C: first.
-        let hostURL = try WineLauncher.stagedProgramURL(resolvedURL, in: bottle)
+        // A file outside drive_c is copied into C: only when it is a Mac path the user chose;
+        // a Windows path must lead to a file on drive C: (see WineLauncher.stagedProgramURL).
+        let hostURL = try WineLauncher.stagedProgramURL(resolvedURL, in: bottle, chosenByUser: chosenByUser)
 
         let runtime = try launcher.runtime(for: bottle)
         let environment = WineEnvironment.make(bottle: bottle, runtime: runtime,
                                                base: ShortcutBuilder.minimalBaseEnvironment,
                                                extra: program.environment)
-        let spec = ProcessSpec(
+        let wineSpec = ProcessSpec(
             executable: runtime.wineBinary,
             arguments: ShortcutBuilder.wineArguments(hostURL: hostURL, arguments: program.arguments,
                                                      mapper: mapper),
             environment: environment,
             currentDirectory: hostURL.deletingLastPathComponent())
+        // Sandboxed bottles: the script starts Wine through sandbox-exec with the bottle's profile,
+        // exactly like a launch from Decanter (the profile file lives in Decanter's data folder).
+        let spec = try launcher.isolatedSpec(wineSpec, bottle: bottle, runtime: runtime)
 
         let fm = FileManager.default
-        let parent = directory ?? fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Applications", isDirectory: true)
-            .appendingPathComponent("Decanter", isDirectory: true)
+        let parent = directory ?? ShortcutBuilder.defaultDirectory
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
 
         let app = parent.appendingPathComponent(bundleName + ".app", isDirectory: true)
@@ -141,6 +149,47 @@ public struct ShortcutBuilder: Sendable {
         try Data(plist.utf8).write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
         try Data("APPL????".utf8).write(to: contents.appendingPathComponent("PkgInfo"), options: .atomic)
         return app
+    }
+
+    // MARK: - Removing shortcuts
+
+    /// ~/Applications/Decanter, where shortcuts go by default.
+    public static var defaultDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications", isDirectory: true)
+            .appendingPathComponent("Decanter", isDirectory: true)
+    }
+
+    /// Shortcut apps in `directory` that were made for `bottleID` (by their bundle identifier,
+    /// `org.decanter.shortcut.<bottle id>.<program id>`).
+    public static func shortcuts(forBottleID bottleID: UUID, in directory: URL = defaultDirectory) -> [URL] {
+        let prefix = "org.decanter.shortcut." + bottleID.uuidString.lowercased() + "."
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.sorted().compactMap { name -> URL? in
+            guard name.hasSuffix(".app") else { return nil }
+            let app = directory.appendingPathComponent(name, isDirectory: true)
+            let plist = app.appendingPathComponent("Contents/Info.plist")
+            guard let data = try? Data(contentsOf: plist),
+                  let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let identifier = info["CFBundleIdentifier"] as? String,
+                  identifier.hasPrefix(prefix) else { return nil }
+            return app
+        }
+    }
+
+    /// Deletes every shortcut made for `bottleID` in `directory`. A shortcut fixes the isolation
+    /// that applied when it was made (a sealed or open bottle's shortcut starts Wine without the
+    /// sandbox), so Decanter removes them whenever a bottle's isolation changes. Returns the
+    /// removed apps.
+    @discardableResult
+    public static func removeShortcuts(forBottleID bottleID: UUID, in directory: URL = defaultDirectory) -> [URL] {
+        var removed: [URL] = []
+        for app in shortcuts(forBottleID: bottleID, in: directory) {
+            if (try? FileManager.default.removeItem(at: app)) != nil {
+                removed.append(app)
+            }
+        }
+        return removed
     }
 
     // MARK: - Helpers

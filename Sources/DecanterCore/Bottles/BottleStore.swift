@@ -130,7 +130,20 @@ public final class BottleStore: @unchecked Sendable {
         try validateNewName(newName, excluding: nil)
         try paths.ensureDirectories()
         let dest = uniqueDirectory(for: newName)
-        try fm.copyItem(at: bottle.url, to: dest)
+        // Descriptor-based copy that never follows a link inside the bottle and skips FIFOs and
+        // devices: a program in the bottle may have prepared its prefix to trap a plain copy
+        // (links to private files, folders swapped for links while copying). Callers stop the
+        // bottle's programs first.
+        do {
+            try SafePath.copyTree(from: bottle.url, to: dest)
+        } catch {
+            if let parent = try? SafePath.openDirectory(dest.deletingLastPathComponent(),
+                                                        inside: dest.deletingLastPathComponent(), repair: false) {
+                SafePath.removeTree(dest.lastPathComponent, in: parent)
+                close(parent)
+            }
+            throw error
+        }
         let copy = Bottle(
             id: UUID(),
             name: newName,

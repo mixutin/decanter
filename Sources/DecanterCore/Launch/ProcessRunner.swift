@@ -6,8 +6,19 @@ public final class ProcessRunner: @unchecked Sendable {
     /// (e.g. a daemonised `wineserver`) can inherit the pipe and keep it open long after the
     /// direct child is gone; we do not want to wait for them.
     static let drainGracePeriod: TimeInterval = 2
+    /// Output kept in memory by `run` (the last bytes; earlier output is dropped).
+    static let maximumCapturedOutput = 1 << 20
+    /// Most bytes written to one log file; a program that prints without end cannot fill the disk.
+    static let maximumLogSize: UInt64 = 32 << 20
 
-    public init() {}
+    /// When true, `spawn` hands the child the log file's descriptor instead of a pipe. Needed
+    /// by short-lived callers (the CLI exits right after starting a program; a pipe without a
+    /// reader would kill the program with SIGPIPE). The log is then not size-limited.
+    public let inheritsLogDescriptor: Bool
+
+    public init(inheritsLogDescriptor: Bool = false) {
+        self.inheritsLogDescriptor = inheritsLogDescriptor
+    }
 
     /// Runs to completion; captures output; optionally tees output to `log`
     /// (appending to a file, creating it if needed). Does not throw on non-zero status.
@@ -63,22 +74,43 @@ public final class ProcessRunner: @unchecked Sendable {
     }
 
     /// Starts without waiting; stdout/stderr go to `log` (or /dev/null). Returns the Process.
+    ///
+    /// The child never gets a descriptor of the log file itself (it could write anything there,
+    /// without limit, through a descriptor the sandbox no longer checks): it writes into a pipe
+    /// that Decanter drains into the log, up to `maximumLogSize` bytes.
     @discardableResult
     public func spawn(_ spec: ProcessSpec, log: URL? = nil) throws -> Process {
         let process = ProcessRunner.makeProcess(spec)
         process.standardInput = FileHandle.nullDevice
-        if let log = log {
+        if let log = log, inheritsLogDescriptor {
             let handle = try ProcessRunner.openLog(log)
             process.standardOutput = handle
             process.standardError = handle
+            defer { try? handle.close() } // the child has its own copy
+            try process.run()
+        } else if let log = log {
+            let handle = try ProcessRunner.openLog(log)
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            let collector = ProcessOutputCollector(log: handle, keepOutput: false)
+            let readHandle = pipe.fileHandleForReading
             do {
                 try process.run()
             } catch {
-                try? handle.close()
+                _ = collector.finish()
                 throw error
             }
-            // The child has its own copy of the descriptor.
-            try? handle.close()
+            // Drained without blocking a thread: grandchildren (wineserver) may keep the pipe open.
+            readHandle.readabilityHandler = { fileHandle in
+                let chunk = fileHandle.availableData
+                if chunk.isEmpty {
+                    fileHandle.readabilityHandler = nil
+                    _ = collector.finish()
+                } else {
+                    collector.append(chunk)
+                }
+            }
         } else {
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
@@ -120,28 +152,49 @@ public final class ProcessRunner: @unchecked Sendable {
     }
 }
 
-/// Thread-safe accumulator for a child's output, optionally teeing to a log file.
+/// Thread-safe accumulator for a child's output, optionally teeing to a log file. Keeps only the
+/// last `ProcessRunner.maximumCapturedOutput` bytes in memory and writes at most
+/// `ProcessRunner.maximumLogSize` bytes to the log.
 final class ProcessOutputCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var buffer = Data()
     private var log: FileHandle?
+    private var logged: UInt64 = 0
+    private let keepOutput: Bool
     private var finished = false
     private var result: String = ""
 
-    init(log: FileHandle?) {
+    init(log: FileHandle?, keepOutput: Bool = true) {
         self.log = log
+        self.keepOutput = keepOutput
     }
 
     func append(_ data: Data) {
         lock.lock()
         defer { lock.unlock() }
         guard !finished else { return }
-        buffer.append(data)
+        if keepOutput {
+            buffer.append(data)
+            let limit = ProcessRunner.maximumCapturedOutput
+            if buffer.count > limit {
+                buffer = Data(buffer.suffix(limit))
+            }
+        }
         // The throwing API: the legacy write(_:) raises an uncatchable exception on I/O errors.
         // A failed log write (disk full, volume removed) must not take the process down.
         if let handle = log {
+            let room = ProcessRunner.maximumLogSize > logged ? ProcessRunner.maximumLogSize - logged : 0
+            let slice = data.prefix(Int(min(UInt64(data.count), room)))
             do {
-                try handle.write(contentsOf: data)
+                if !slice.isEmpty {
+                    try handle.write(contentsOf: slice)
+                    logged += UInt64(slice.count)
+                }
+                if UInt64(data.count) > room {
+                    try handle.write(contentsOf: Data("\n[Decanter: log limit reached; further output dropped]\n".utf8))
+                    try? handle.close()
+                    log = nil
+                }
             } catch {
                 try? handle.close()
                 log = nil
@@ -156,6 +209,7 @@ final class ProcessOutputCollector: @unchecked Sendable {
         if !finished {
             finished = true
             result = String(decoding: buffer, as: UTF8.self)
+            buffer = Data()
             try? log?.close()
             log = nil
         }
