@@ -1,6 +1,6 @@
 #!/bin/sh
 # Put the decanter CLI on PATH.
-CLI="/Applications/Decanter.app/Contents/Resources/bin/decanter"
+CLI="/Applications/Decanter.app/Contents/Helpers/decanter"
 if [ -x "$CLI" ]; then
   mkdir -p /usr/local/bin
   ln -sf "$CLI" /usr/local/bin/decanter

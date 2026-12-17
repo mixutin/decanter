@@ -28,8 +28,9 @@ Sources/DecanterCore/
   Bottles/           BottleStore, PathMapper, RegistryCommand
   Launch/            WineEnvironment, ProcessSpec, ProcessRunner, WineLauncher
   Programs/          PEFile, ShellLink, ProgramScanner
-  Integration/       Winetricks, ShortcutBuilder, Recipe, RecipeRunner
-  Recipes/*.json     bundled installer recipes (SwiftPM resource, `Bundle.module`)
+  Integration/       Winetricks, ShortcutBuilder, Recipe, RecipeRunner, BundledRecipes
+                     (built-in recipes embedded as JSON string literals; no resource bundle,
+                     no `Bundle.module`, which traps when its bundle is not beside the executable)
 Sources/decanter/    CLI (main.swift + Commands/*.swift), hand-rolled argument parsing
 Sources/DecanterApp/ SwiftUI app (macOS only)
 Tests/DecanterCoreTests/
@@ -109,8 +110,11 @@ public struct RuntimeInstaller: Sendable {
     /// `runtimesRoot/<release.id>/`, finds the directory containing bin/wine(64) anywhere inside
     /// (e.g. "Wine Stable.app/Contents/Resources/wine"), writes `runtime.json`, removes quarantine
     /// (`/usr/bin/xattr -dr com.apple.quarantine` on macOS, ignore failure), returns the runtime.
-    public func install(_ release: RuntimeRelease,
+    /// Refuses (.unsupported) a release without a SHA-256 unless allowUnverified (CLI:
+    /// `--allow-unverified`; the app never installs unverified builds).
+    public func install(_ release: RuntimeRelease, allowUnverified: Bool = false,
                         progress: (@Sendable (Double) -> Void)? = nil) async throws -> WineRuntime
+    public static func isVerifiable(_ release: RuntimeRelease) -> Bool
     /// Deletes a managed runtime's directory. Throws .unsupported for non-managed runtimes.
     public func uninstall(_ runtime: WineRuntime) throws
     /// Helper used by install and tests: first directory under `dir` (breadth-first, max depth 6)
@@ -132,6 +136,7 @@ public final class BottleStore: @unchecked Sendable {
     /// Creates directory + bottle.json (does NOT run wineboot; WineLauncher.initializePrefix does).
     /// Name rules: 1–64 chars, no "/" or ":" , not "." or "..", unique case-insensitively.
     /// Directory name = name with unsafe chars replaced by "-"; uniquified with " 2", " 3" …
+    /// Throws .unsupported for settings.arch == .win32 on macOS (Wine there is 64-bit/WoW64 only).
     public func create(name: String, runtimeID: String? = nil,
                        settings: BottleSettings = BottleSettings()) throws -> Bottle
     /// Writes bottle.json atomically (pretty-printed, sorted keys, ISO-8601 dates).
@@ -149,11 +154,15 @@ public final class BottleStore: @unchecked Sendable {
 public struct PathMapper: Sendable {
     public init(prefix: URL)
     /// "C:\\Program Files\\x.exe" → <prefix>/drive_c/Program Files/x.exe. Drive letters map via
-    /// <prefix>/dosdevices/<letter>: symlink if present; "Z:" defaults to "/" when no symlink.
+    /// <prefix>/dosdevices/<letter>: symlink if present; "C:" falls back to drive_c; "Z:" falls
+    /// back to "/" only while <prefix>/dosdevices does not exist (once it exists, a missing z:
+    /// means the drive was removed — an isolated bottle — and Z: paths map to nil).
     /// Case-insensitive drive letter, accepts "/" or "\\" separators. nil for non-absolute input.
     public func hostURL(forWindowsPath path: String) -> URL?
-    /// Host path inside drive_c → "C:\\...". Anything else → "Z:\\" + path with "\\" separators.
+    /// Host path inside drive_c → "C:\\...". Anything else → "Z:\\" + path with "\\" separators
+    /// (only reachable while the bottle has drive Z:).
     public func windowsPath(forHostURL url: URL) -> String
+    public func isInsideDriveC(_ url: URL) -> Bool
 }
 
 /// Builds `wine reg` argument lists. Pure.
@@ -205,7 +214,9 @@ public enum WineEnvironment {
     /// WINEDLLOVERRIDES built from: dxvk → "d3d9,d3d10core,d3d11,dxgi=n,b"; d3dmetal →
     /// "dxgi,d3d11,d3d12=n,b" (WINED3DMETAL=1 too); plus settings.dllOverrides; entries joined by ";",
     /// sorted by key for determinism; when graphics == .wined3d and no overrides the variable is absent.
-    /// DYLD_FALLBACK_LIBRARY_PATH = runtime.libraryDirectories + existing value (":" joined), when non-empty.
+    /// DYLD_FALLBACK_LIBRARY_PATH = runtime.libraryDirectories + existing value (":" joined), when
+    /// non-empty; with no existing value, dyld's defaults /usr/local/lib:/lib:/usr/lib follow the
+    /// runtime's folders (setting the variable replaces dyld's built-in fallback list).
     /// PATH gets runtime.binDirectory prepended.
     /// Then settings.environment, then `extra`, override everything (later wins).
     public static func make(bottle: Bottle, runtime: WineRuntime,
@@ -219,20 +230,29 @@ public final class WineLauncher: @unchecked Sendable {
     /// bottle.runtimeID → discovery.runtime(id:), else discovery.defaultRuntime(); throws
     /// .runtimeNotFound / .noRuntimeInstalled.
     public func runtime(for bottle: Bottle) throws -> WineRuntime
-    /// Spec for `wine <args>` in this bottle (pure apart from runtime lookup).
+    /// Spec for `wine <args>` in this bottle (pure apart from runtime lookup). Like
+    /// wineserverSpec, throws .unsupported via checkHostCanRun on Apple Silicon without Rosetta 2
+    /// when the wine binary has no arm64 slice (instead of "Bad CPU type in executable").
     public func spec(bottle: Bottle, wineArguments: [String], extraEnvironment: [String: String] = [:],
                      currentDirectory: URL? = nil) throws -> ProcessSpec
+    public static var isRosettaMissing: Bool { get }
+    public static func checkHostCanRun(_ runtime: WineRuntime) throws
     /// `wineboot --init`, then applies RegistryCommand.commands(for:). Waits. Logs to logFile(…).
+    /// Throws .unsupported for a win32 bottle on macOS.
     public func initializePrefix(_ bottle: Bottle) async throws
     /// Re-applies registry settings after a settings change (prefix must exist).
     public func applySettings(_ bottle: Bottle) async throws
     /// Launches a program without waiting. `program` may be a host path or a Windows path
     /// (converted with PathMapper; throws .programNotFound if the host file does not exist).
+    /// If the file is outside drive_c and the bottle has no drive Z: (isolated from Mac files),
+    /// it is first copied into C:\\users\\Public\\Downloads\\Decanter (stagedProgramURL) and the copy runs.
     /// Wine arguments by extension (case-insensitive):
     ///   .exe (and anything else) → [hostPath] + arguments
-    ///   .msi → ["msiexec", "/i", hostPath] + arguments
-    ///   .bat/.cmd → ["cmd", "/c", hostPath] + arguments
+    ///   .msi → ["msiexec", "/i", PathMapper.windowsPath(forHostURL:)] + arguments
+    ///   .bat/.cmd → ["cmd", "/c", PathMapper.windowsPath(forHostURL:)] + arguments
     ///   .lnk → ["start", "/unix", hostPath] + arguments
+    /// msiexec and cmd read a leading "/" as a switch, hence the Windows path ("C:\\…" inside
+    /// drive_c, otherwise "Z:\\…", which relies on drive Z: — guaranteed by the staging above).
     /// currentDirectory = the program's folder. Runs initializePrefix first if !bottle.isInitialized.
     @discardableResult
     public func launch(bottle: Bottle, program: String, arguments: [String] = [],
@@ -314,7 +334,10 @@ public struct Winetricks: Sendable {
     /// toolsRoot/winetricks and chmods 755. Returns it.
     public func installScript() async throws -> URL
     /// Runs `winetricks -q <verbs>` with the bottle's environment plus WINE=<wineBinary>,
-    /// WINESERVER=<wineserverBinary>. Waits; logs. Locates or installs the script first.
+    /// WINESERVER=<wineserverBinary>, PATH = runtime bin : /opt/homebrew/bin : /usr/local/bin :
+    /// inherited PATH (so cabextract etc. are found when the app starts from Finder). Waits; logs.
+    /// Locates or installs the script first. Throws .unsupported ("brew install cabextract")
+    /// when cabextract is missing and a verb other than a settings verb is requested.
     public func run(verbs: [String], in bottle: Bottle) async throws -> ProcessResult
     /// Curated common verbs for the UI.
     public static let commonVerbs: [WinetricksVerb]
@@ -340,7 +363,7 @@ public struct ShortcutBuilder: Sendable {
                                in directory: URL? = nil) throws -> URL
 }
 
-/// A JSON installer recipe, bundled in Recipes/*.json.
+/// A JSON installer recipe. The built-in ones are JSON string literals in BundledRecipes.
 public struct Recipe: Codable, Hashable, Identifiable, Sendable {
     public var id: String              // "steam"
     public var name: String            // "Steam"
@@ -356,7 +379,8 @@ public struct Recipe: Codable, Hashable, Identifiable, Sendable {
         public var sha256: String?
         public var arguments: [String]
     }
-    /// All bundled recipes (Bundle.module/Recipes), sorted by name. Never throws; skips bad files.
+    /// All built-in recipes (BundledRecipes), sorted by name. Never throws; skips bad entries.
+    /// Does not use Bundle.module.
     public static func bundled() -> [Recipe]
 }
 
@@ -364,20 +388,21 @@ public struct RecipeRunner: Sendable {
     public init(store: BottleStore, launcher: WineLauncher, winetricks: Winetricks,
                 downloader: Downloader = Downloader())
     /// Creates (or reuses, if `existing` is given) a bottle, initializes the prefix, applies
-    /// settings, runs winetricks verbs, downloads and runs the installer (waits), pins launchPath
+    /// settings, runs winetricks verbs, downloads the installer into the bottle's
+    /// C:\\users\\Public\\Downloads\\Decanter\\<recipe id>\\ and runs it (waits), pins launchPath
     /// if it exists afterwards, saves and returns the bottle. Reports human-readable steps.
     public func run(_ recipe: Recipe, bottleName: String, existing: Bottle? = nil,
                     status: (@Sendable (String) -> Void)? = nil) async throws -> Bottle
 }
 ```
 
-Bundled recipes (Sources/DecanterCore/Recipes/): `steam.json`
+Bundled recipes (Sources/DecanterCore/Integration/BundledRecipes.swift): `steam`
 (installer `https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe`, args ["/S"],
 winetricks [], settings win10 + msync, launchPath `C:\Program Files (x86)\Steam\steam.exe`),
-`epic-games.json` (`https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi`,
+`epic-games` (`https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncherInstaller.msi`,
 args ["/qn"], launchPath `C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe`),
-`gog-galaxy.json` (no installer URL pinned — `installer: null`, notes tell the user to run the
-installer they downloaded), `notepad-plus-plus.json`
+`gog-galaxy` (no installer URL pinned — `installer: null`, notes tell the user to run the
+installer they downloaded), `notepad-plus-plus`
 (`https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.7.1/npp.8.7.1.Installer.x64.exe`,
 args ["/S"], launchPath `C:\Program Files\Notepad++\notepad++.exe`). No sha256 (vendors rotate them).
 
@@ -390,12 +415,14 @@ Async work runs inside a top-level `@main struct DecanterCLI { static func main(
 ```
 decanter runtimes [list]                 table: id, name, version, kind, D3DMetal, (default *)
 decanter runtimes available              RuntimeCatalog.fetchReleases()
-decanter runtimes install <release-id>   with a textual progress bar
+decanter runtimes install <release-id> [--allow-unverified]
+                                         with a textual progress bar; refuses builds without a
+                                         published SHA-256 unless --allow-unverified
 decanter runtimes add <path> [--name N]  adds a custom runtime to preferences
 decanter runtimes default <runtime-id>
 decanter runtimes remove <runtime-id>    managed: uninstall; custom: drop from prefs
 decanter bottles [list]
-decanter bottles create <name> [--runtime ID] [--windows win10] [--arch win64|win32]
+decanter bottles create <name> [--runtime ID] [--windows win10] [--arch win64|win32 (win32: not on macOS)]
                                          [--graphics wined3d|dxvk|d3dmetal] [--no-init]
 decanter bottles delete <name> [--yes]   asks y/N on a TTY unless --yes
 decanter bottles info <name>             settings, paths, pinned programs
@@ -437,8 +464,9 @@ SwiftUI `@main struct DecanterApp: App`, `NavigationSplitView`:
 * scripts/build-app.sh: `swift build -c release --product DecanterApp`, then assembles
   `build/Decanter.app` (Contents/MacOS/Decanter, Contents/Info.plist with CFBundleDocumentTypes for
   exe/msi/bat/lnk, LSMinimumSystemVersion 13.0, NSHighResolutionCapable), copies the
-  `Decanter_DecanterCore.bundle` resource bundle into Contents/Resources, also copies the
-  `decanter` CLI into Contents/Resources/bin, ad-hoc codesigns (`codesign --force --deep -s -`).
+  `decanter` CLI into Contents/Helpers (standard place for nested code; the .pkg postinstall links
+  it as /usr/local/bin/decanter), ad-hoc signs the CLI first and then the app
+  (`codesign --force -s -`). No resource bundle: recipes are compiled in.
 
 ## Licensing notes (for README)
 

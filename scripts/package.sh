@@ -25,10 +25,14 @@ BUILD_NUMBER="${GITHUB_RUN_NUMBER:-1}"
   || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $BUILD_NUMBER" "$APP/Contents/Info.plist"
 
 # Sign (ad-hoc unless a real identity is given). Re-sign after changing Info.plist.
+# The CLI in Contents/Helpers is nested code: sign it on its own first, then the app.
+CLI="$APP/Contents/Helpers/decanter"
 if [[ -n "${SIGN_IDENTITY:-}" ]]; then
-  codesign --force --deep --options runtime --timestamp -s "$SIGN_IDENTITY" "$APP"
+  codesign --force --options runtime --timestamp -s "$SIGN_IDENTITY" "$CLI"
+  codesign --force --options runtime --timestamp -s "$SIGN_IDENTITY" "$APP"
 else
-  codesign --force --deep -s - "$APP"
+  codesign --force -s - "$CLI"
+  codesign --force -s - "$APP"
 fi
 codesign --verify --deep --strict "$APP"
 

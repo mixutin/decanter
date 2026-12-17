@@ -10,6 +10,8 @@ the bottle you put it in, and to make sure that what you download from this proj
 - **HTTPS only.** Downloads over plain HTTP are refused.
 - **Verified downloads.** Wine runtimes are checked against the SHA-256 digest that GitHub publishes
   for each release asset. A runtime whose checksum does not match is deleted and not installed.
+  A build with no published checksum is not installed at all (the CLI can override this with
+  `--allow-unverified`; the app never installs unverified builds).
 - **Safe extraction.** Archives are listed before extraction. Any entry with an absolute path or
   `..` is rejected, so an archive cannot write outside its own folder.
 - **No shell injection.** Programs are started with `Process` and an argument list, never through a

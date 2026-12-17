@@ -13,8 +13,7 @@ var products: [Product] = [
 var targets: [Target] = [
     .target(
         name: "DecanterCore",
-        path: "Sources/DecanterCore",
-        resources: [.copy("Recipes")]
+        path: "Sources/DecanterCore"
     ),
     .executableTarget(
         name: "decanter",

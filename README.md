@@ -93,6 +93,9 @@ decanter runtimes available
 decanter runtimes install wine-stable-10.0
 ```
 
+Builds without a published SHA-256 checksum are refused, because Decanter cannot verify them
+(`decanter runtimes available` shows which are verified). `--allow-unverified` overrides this.
+
 ```bash
 decanter bottles create Games --windows win10
 ```
@@ -145,8 +148,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). In short:
 
 ## Contributing recipes
 
-Recipes are JSON files in `Sources/DecanterCore/Recipes/`. Copy an existing one, set the installer
-URL, the Winetricks verbs and the bottle settings it needs, and open a pull request.
+Recipes are JSON documents embedded in `Sources/DecanterCore/Integration/BundledRecipes.swift`
+(compiled in, so the app and the CLI always find them). Copy an existing entry, set the installer
+URL (HTTPS only), the Winetricks verbs and the bottle settings it needs, and open a pull request.
 
 ## Licenses
 
