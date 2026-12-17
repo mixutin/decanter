@@ -12,7 +12,7 @@ on:
 jobs:
   lab:
     runs-on: ${{ github.event.inputs.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 35
     env:
       DECANTER_HOME: ${{ github.workspace }}/.decanter-home
       GITHUB_TOKEN: ${{ github.token }}
@@ -29,38 +29,31 @@ jobs:
         shell: bash {0}
         run: |
           WINE=$(ls -d "$DECANTER_HOME"/Runtimes/*/*/Contents/Resources/wine/bin/wine | head -1)
-          t() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          WS="$(dirname "$WINE")/wineserver"
+          # Run with a time limit; on timeout also stop every Wine process so pipes close.
+          t() { local secs=$1; shift; "$@" > /tmp/lab.out 2>&1 & local pid=$!
+                ( sleep "$secs"; echo "TIMEOUT after ${secs}s" >> /tmp/lab.out; kill $pid 2>/dev/null; pkill -9 -f "wine" 2>/dev/null ) & local w=$!
+                wait $pid; local rc=$?; kill $w 2>/dev/null; grep -v "VK_\|^	\|mvk-info" /tmp/lab.out | tail -40; return $rc; }
           stamp() { echo "[$(date +%T)] $*"; }
           sw_vers; uname -m; echo "WINE=$WINE"; "$WINE" --version
 
-          stamp "A1 plain wineboot --init (stock env, default WINEDEBUG)"
-          export WINEPREFIX="$HOME/lab-a"
-          WINEDLLOVERRIDES="mscoree,mshtml=" t 600 "$WINE" wineboot --init 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
-          ls "$WINEPREFIX" "$WINEPREFIX/dosdevices" 2>&1
-          stamp "A2 wineserver -w"; t 120 "$(dirname "$WINE")/wineserver" -w; stamp "exit=$?"
-          stamp "A3 plain cmd /c echo"
-          t 300 "$WINE" cmd /c echo plain-ok 2>&1 | grep -v "VK_\|^	" | tail -20; stamp "exit=${PIPESTATUS[0]}"
-          "$(dirname "$WINE")/wineserver" -k || true
+          stamp "H1 headless: wineboot --init with winemac.drv disabled"
+          export WINEPREFIX="$HOME/lab-h"
+          WINEDLLOVERRIDES="mscoree,mshtml=;winemac.drv=d" t 420 "$WINE" wineboot --init; stamp "exit=$?"
+          ls "$WINEPREFIX" 2>&1; t 60 "$WS" -w; stamp "wineserver -w exit=$?"
+          stamp "H2 headless: cmd /c echo"
+          WINEDLLOVERRIDES="mscoree,mshtml=;winemac.drv=d" t 180 "$WINE" cmd /c echo headless-ok; stamp "exit=$?"
+          "$WS" -k 2>/dev/null; sleep 2
 
-          stamp "B1 plain wine with Decanter's variables (MSYNC, DYLD, mscoree=d)"
-          export WINEPREFIX="$HOME/lab-b"
-          WINEMSYNC=1 WINEDLLOVERRIDES="mscoree=d;mshtml=d;winemenubuilder.exe=d" \
+          stamp "H3 headless with Decanter's variables (MSYNC, DYLD, mscoree=d)"
+          export WINEPREFIX="$HOME/lab-h3"
+          WINEMSYNC=1 WINEDLLOVERRIDES="mscoree=d;mshtml=d;winemenubuilder.exe=d;winemac.drv=d" \
             DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$(dirname "$WINE")")/lib:/usr/local/lib:/lib:/usr/lib" \
-            t 600 "$WINE" wineboot --init 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
+            t 420 "$WINE" wineboot --init; stamp "exit=$?"
           ls "$WINEPREFIX" 2>&1
-          "$(dirname "$WINE")/wineserver" -k || true
+          "$WS" -k 2>/dev/null; sleep 2
 
-          stamp "B2 same, without WINEMSYNC"
-          export WINEPREFIX="$HOME/lab-b2"
-          WINEDLLOVERRIDES="mscoree=d;mshtml=d;winemenubuilder.exe=d" \
-            DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$(dirname "$WINE")")/lib:/usr/local/lib:/lib:/usr/lib" \
-            t 600 "$WINE" wineboot --init 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
-          ls "$WINEPREFIX" 2>&1
-          "$(dirname "$WINE")/wineserver" -k || true
-
-          stamp "C Decanter open bottle, WINEDEBUG=err+all,warn+module"
-          decanter bottles create L --isolation open --no-init --yes >/dev/null
-          decanter bottles set L dll.mscoree=d dll.mshtml=d "debug=err+all,warn+module" >/dev/null
-          DECANTER_VERBOSE=1 t 600 decanter run L 'C:\windows\system32\cmd.exe' --wait -- /c echo decanter-ok 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
-          for f in "$DECANTER_HOME"/Logs/*; do echo "--- $f"; grep -v "VK_\|^	" "$f" | tail -40; done
-          ps axo pid,etime,command | grep -i "wine\|\.exe" | grep -v grep
+          stamp "G1 with the Mac driver (default), WINEDEBUG=+process,err+all — where does it hang?"
+          export WINEPREFIX="$HOME/lab-g"
+          WINEDEBUG="+process,err+all" WINEDLLOVERRIDES="mscoree,mshtml=" t 240 "$WINE" wineboot --init; stamp "exit=$?"
+          ps axo pid,etime,command | grep -i "wine\|\.exe" | grep -v grep | cut -c1-200
