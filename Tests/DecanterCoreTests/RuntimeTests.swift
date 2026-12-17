@@ -781,4 +781,29 @@ final class RuntimeTests: XCTestCase {
         XCTAssertTrue(RuntimeCatalog.describeFailure(status: 403, remaining: "0").contains("GITHUB_TOKEN"))
         XCTAssertEqual(RuntimeCatalog.describeFailure(status: 500, remaining: nil), "GitHub API returned HTTP 500")
     }
+
+    /// Asset names as published upstream in December 2026.
+    func testParsesCurrentUpstreamAssetNames() {
+        XCTAssertEqual(RuntimeCatalog.parseAssetName("wine-stable-11.0_1-macos-x64.tar.xz")?.channel, "stable")
+        XCTAssertEqual(RuntimeCatalog.parseAssetName("wine-stable-11.0_1-macos-x64.tar.xz")?.version, "11.0_1")
+        XCTAssertEqual(RuntimeCatalog.parseAssetName("wine-devel-11.23-macos-x64.tar.xz")?.version, "11.23")
+        XCTAssertEqual(RuntimeCatalog.parseAssetName("wine-staging-11.6_1-macos-x64.tar.xz")?.channel, "staging")
+        XCTAssertEqual(RuntimeCatalog.parseAssetName("wine-stable-10.0-osx64.tar.xz")?.version, "10.0")
+        XCTAssertNil(RuntimeCatalog.parseAssetName("wine-stable-11.0-rc1-macos-x64.tar.xz"))
+        XCTAssertNil(RuntimeCatalog.parseAssetName("wine-stable-11.0 x-macos-x64.tar.xz"))
+        XCTAssertNil(RuntimeCatalog.parseAssetName("wine-stable-11.0-macos-arm64.tar.xz"))
+    }
+
+    func testCurrentUpstreamReleaseJSONYieldsVerifiedBuilds() throws {
+        let json = """
+        [{"tag_name":"11.23","draft":false,"prerelease":false,"assets":[
+          {"name":"wine-devel-11.23-macos-x64.tar.xz","size":1,"browser_download_url":"https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.23/wine-devel-11.23-macos-x64.tar.xz","digest":"sha256:65b8b5c9a3efce2c9048e3f1210d2e16800266fd641b4ed608a74332fad23a40"}]},
+         {"tag_name":"11.0_1","draft":false,"prerelease":false,"assets":[
+          {"name":"wine-stable-11.0_1-macos-x64.tar.xz","size":2,"browser_download_url":"https://github.com/Gcenx/macOS_Wine_builds/releases/download/11.0_1/wine-stable-11.0_1-macos-x64.tar.xz","digest":"sha256:b50dc50ec7f41d58b115a6b685d4d1315ba3c797bd3aa0f49213f2703cb82388"}]}]
+        """
+        let releases = try RuntimeCatalog.parseGitHubReleases(Data(json.utf8))
+        XCTAssertEqual(Set(releases.map(\.id)), ["wine-devel-11.23", "wine-stable-11.0_1"])
+        XCTAssertTrue(releases.allSatisfy { $0.sha256?.count == 64 })
+        XCTAssertTrue(releases.allSatisfy { RuntimeInstaller.isVerifiable($0) })
+    }
 }

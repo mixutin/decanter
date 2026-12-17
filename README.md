@@ -94,7 +94,7 @@ decanter runtimes available
 ```
 
 ```bash
-decanter runtimes install wine-stable-10.0
+decanter runtimes install wine-stable-11.0_1
 ```
 
 Builds without a published SHA-256 checksum are refused, because Decanter cannot verify them

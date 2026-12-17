@@ -71,7 +71,7 @@ must not spawn processes (it must be fast and side-effect free); use runtime.jso
 
 ```swift
 public struct RuntimeRelease: Codable, Hashable, Identifiable, Sendable {
-    public var id: String          // e.g. "wine-stable-10.0"
+    public var id: String          // e.g. "wine-stable-11.0_1"
     public var name: String        // "Wine Stable 10.0"
     public var version: String
     public var channel: String     // "stable" | "devel" | "staging" | "crossover"
@@ -85,7 +85,7 @@ public struct RuntimeCatalog: Sendable {
     /// Lists installable builds from the open-source macOS Wine builds published at
     /// https://github.com/Gcenx/macOS_Wine_builds (releases API:
     /// https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases). Uses assets named like
-    /// `wine-stable-10.0-osx64.tar.xz`, `wine-devel-…`, `wine-staging-…`. Newest first.
+    /// `wine-stable-11.0_1-macos-x64.tar.xz` (older: `…-osx64.tar.xz`), `wine-devel-…`, `wine-staging-…`. Newest first.
     public func fetchReleases() async throws -> [RuntimeRelease]
     /// Pure parser used by fetchReleases (tested offline with fixture JSON).
     public static func parseGitHubReleases(_ data: Data) throws -> [RuntimeRelease]

@@ -35,7 +35,7 @@ final class URLSessionBox: @unchecked Sendable {
 /// https://github.com/Gcenx/macOS_Wine_builds.
 public struct RuntimeCatalog: Sendable {
     public static let releasesAPIURL =
-        URL(string: "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=40")!
+        URL(string: "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=100")!
 
     private let box: URLSessionBox
 
@@ -103,8 +103,8 @@ public struct RuntimeCatalog: Sendable {
 
     /// Pure parser used by fetchReleases (tested offline with fixture JSON).
     ///
-    /// Accepts assets named `wine-(stable|devel|staging)-<version>-osx64.tar.xz` and
-    /// `wine-crossover-<version>-osx64.tar.xz` (channel "crossover"), where `<version>` starts
+    /// Accepts assets named `wine-(stable|devel|staging)-<version>-macos-x64.tar.xz` (Wine 11+)
+    /// or `...-osx64.tar.xz` (older), and `wine-crossover-<version>-…` (channel "crossover"), where `<version>` starts
     /// with a digit and contains no "-". Draft releases are skipped; duplicates (same id) keep the
     /// first occurrence. Result is sorted by version descending, then channel.
     public static func parseGitHubReleases(_ data: Data) throws -> [RuntimeRelease] {
@@ -158,11 +158,12 @@ public struct RuntimeCatalog: Sendable {
         return channels.firstIndex(of: channel) ?? channels.count
     }
 
-    /// "wine-stable-10.0-osx64.tar.xz" → ("stable", "10.0"); nil when the name does not match.
+    /// "wine-stable-11.0_1-macos-x64.tar.xz" → ("stable", "11.0_1"); nil when the name does not match.
     static func parseAssetName(_ name: String) -> (channel: String, version: String)? {
         let prefix = "wine-"
-        let suffix = "-osx64.tar.xz"
-        guard name.hasPrefix(prefix), name.hasSuffix(suffix),
+        // Upstream switched from "-osx64" to "-macos-x64" with Wine 11; accept both.
+        guard let suffix = ["-macos-x64.tar.xz", "-osx64.tar.xz"].first(where: { name.hasSuffix($0) }),
+              name.hasPrefix(prefix),
               name.count > prefix.count + suffix.count else { return nil }
         let middle = String(name.dropFirst(prefix.count).dropLast(suffix.count))
         guard let dash = middle.firstIndex(of: "-") else { return nil }
@@ -170,7 +171,8 @@ public struct RuntimeCatalog: Sendable {
         let version = String(middle[middle.index(after: dash)...])
         guard channels.contains(channel) else { return nil }
         guard let first = version.first, first.isASCII, first.isNumber else { return nil }
-        guard !version.contains("-"), !version.contains("/") else { return nil }
+        // Versions look like "11.0", "11.23" or "11.0_1" (a rebuild); allow nothing else.
+        guard version.allSatisfy({ $0.isASCII && ($0.isNumber || $0.isLetter || $0 == "." || $0 == "_") }) else { return nil }
         return (channel: channel, version: version)
     }
 
