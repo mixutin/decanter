@@ -91,6 +91,32 @@ jobs:
         if: always()
         run: decanter kill Smoke || true
 
+      - name: Diagnostics on failure
+        if: failure()
+        shell: bash {0}
+        run: |
+          echo "::group::Sandbox profile"
+          cat "$DECANTER_HOME"/Sandbox/*.sb 2>/dev/null
+          echo "::endgroup::"
+          echo "::group::Sandbox denials (kernel log, last 30 min)"
+          log show --last 30m --style compact --predicate 'sender == "Sandbox" OR eventMessage CONTAINS "deny("' 2>/dev/null \
+            | grep -i "deny" | grep -vi "mdworker\|spotlight" | sed -E 's/^[0-9-]+ [0-9:.]+ //' | sort | uniq -c | sort -rn | head -80
+          echo "::endgroup::"
+          echo "::group::Decanter logs"
+          for f in "$DECANTER_HOME"/Logs/*; do echo "--- $f"; grep -v "VK_\|^	" "$f" | tail -60; done
+          echo "::endgroup::"
+          echo "::group::Prefix layout"
+          ls -la "$DECANTER_HOME/Bottles/Smoke/prefix" "$DECANTER_HOME/Bottles/Smoke/prefix/drive_c/windows/system32" 2>&1 | head -40
+          echo "::endgroup::"
+          echo "::group::Same command without the macOS sandbox (sealed)"
+          decanter kill Smoke || true
+          decanter bottles create Control --isolation sealed --no-init --yes
+          decanter bottles set Control dll.mscoree=d dll.mshtml=d
+          perl -e 'alarm shift; exec @ARGV' 600 decanter run Control 'C:\windows\system32\cmd.exe' --wait -- /c 'echo control-ok> C:\users\Public\c.txt'; echo "exit=$?"
+          cat "$DECANTER_HOME/Bottles/Control/prefix/drive_c/users/Public/c.txt" 2>&1
+          decanter kill Control || true
+          echo "::endgroup::"
+
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
