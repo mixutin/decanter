@@ -1,0 +1,10 @@
+#!/bin/sh
+# Put the decanter CLI on PATH.
+CLI="/Applications/Decanter.app/Contents/Resources/bin/decanter"
+if [ -x "$CLI" ]; then
+  mkdir -p /usr/local/bin
+  ln -sf "$CLI" /usr/local/bin/decanter
+fi
+# Downloaded builds are not notarized by default; make sure the app opens.
+/usr/bin/xattr -dr com.apple.quarantine /Applications/Decanter.app 2>/dev/null || true
+exit 0

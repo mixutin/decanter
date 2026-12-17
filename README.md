@@ -27,6 +27,31 @@ them from the app, or create a double-clickable Mac shortcut for any of them.
   directly.
 - **CLI**: everything the app does, scriptable with `decanter`.
 
+## Install
+
+Download the latest release from the [Releases page](https://github.com/mixutin/decanter/releases):
+
+- **`Decanter-<version>.pkg`**: installer. Puts `Decanter.app` in `/Applications` and the
+  `decanter` command-line tool in `/usr/local/bin`.
+- **`Decanter-<version>.dmg`**: open it and drag Decanter to Applications.
+- **`Decanter-<version>.zip`**: just the app.
+
+Every push to `main` also produces development builds, attached to that run on the
+[Actions page](https://github.com/mixutin/decanter/actions).
+
+Builds are not notarized by Apple unless signing secrets are configured, so the first time you
+open the app, macOS may say it can't verify it. Right-click Decanter.app and choose **Open**, or run:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Decanter.app
+```
+
+### Releasing
+
+Push a tag such as `v0.2.0` (or run the **Release** workflow by hand). GitHub Actions tests, builds,
+and publishes the `.pkg`, `.dmg`, `.zip` and `SHA256SUMS.txt` as a GitHub Release. To package
+locally: `VERSION=0.2.0 ./scripts/package.sh` (outputs land in `build/dist/`).
+
 ## Requirements
 
 - macOS 13 Ventura or later (Apple Silicon needs Rosetta 2: `softwareupdate --install-rosetta`)
@@ -35,7 +60,7 @@ them from the app, or create a double-clickable Mac shortcut for any of them.
 ## Build
 
 ```bash
-git clone <this repo> decanter && cd decanter
+git clone https://github.com/mixutin/decanter && cd decanter
 ```
 
 ```bash

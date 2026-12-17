@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Decanter __VERSION__</title>
+    <organization>org.decanter</organization>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <os-version min="13.0"/>
+    <welcome mime-type="text/plain"><![CDATA[Decanter runs Windows programs on your Mac using Wine.
+
+This installs Decanter.app into /Applications and the `decanter` command-line tool into /usr/local/bin.
+
+Decanter downloads Wine itself the first time you start it.]]></welcome>
+    <choices-outline>
+        <line choice="default"/>
+    </choices-outline>
+    <choice id="default" title="Decanter">
+        <pkg-ref id="org.decanter.Decanter"/>
+    </choice>
+    <pkg-ref id="org.decanter.Decanter" version="__VERSION__" onConclusion="none">Decanter-component.pkg</pkg-ref>
+</installer-gui-script>
