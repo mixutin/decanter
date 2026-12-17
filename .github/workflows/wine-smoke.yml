@@ -1,0 +1,88 @@
+name: Wine smoke test
+
+# End-to-end check on a real Mac: Decanter downloads and verifies a Wine build, creates a
+# sandboxed bottle, runs Windows programs in it, and Windows code tries to write to the Mac.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: wine-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    env:
+      DECANTER_HOME: ${{ github.workspace }}/.decanter-home
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rosetta 2 (Wine builds are x86_64)
+        run: softwareupdate --install-rosetta --agree-to-license || true
+
+      - name: Build the CLI
+        run: |
+          swift build -c release --product decanter
+          echo "$(swift build -c release --show-bin-path)" >> "$GITHUB_PATH"
+
+      - name: Install a verified Wine runtime with Decanter
+        run: |
+          decanter runtimes available | tee available.txt
+          RELEASE=$(grep -oE 'wine-stable-[0-9][0-9.]*' available.txt | head -1)
+          echo "Installing $RELEASE"
+          decanter runtimes install "$RELEASE"
+          decanter runtimes
+
+      - name: Create a sandboxed bottle
+        run: |
+          # Turn off Wine's Mono/Gecko install prompts so nothing waits for a click.
+          decanter bottles create Smoke --no-init
+          decanter bottles set Smoke dll.mscoree=d dll.mshtml=d
+          decanter bottles info Smoke
+
+      - name: Run Windows code inside the sandbox
+        run: |
+          t() { perl -e 'alarm shift; exec @ARGV' 600 "$@"; }
+          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c 'echo hello-from-windows> C:\users\Public\smoke.txt'
+          PREFIX="$DECANTER_HOME/Bottles/Smoke/prefix"
+          cat "$PREFIX/drive_c/users/Public/smoke.txt"
+          grep -q hello-from-windows "$PREFIX/drive_c/users/Public/smoke.txt"
+          decanter bottles verify Smoke
+
+      - name: Windows code must not reach the Mac
+        run: |
+          t() { perl -e 'alarm shift; exec @ARGV' 300 "$@"; }
+          echo "top secret" > "$HOME/decanter-secret.txt"
+          # 1. Write into the home folder through Wine's \\?\unix\ path syntax (bypasses drive letters).
+          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "copy C:\\windows\\win.ini \\\\?\\unix$HOME\\pwned.txt" || true
+          # 2. Read a home-folder file into the bottle.
+          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "copy \\\\?\\unix$HOME\\decanter-secret.txt C:\\users\\Public\\stolen.txt" || true
+          # 3. Persist via a LaunchAgent.
+          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "mkdir \\\\?\\unix$HOME\\Library\\LaunchAgents & copy C:\\windows\\win.ini \\\\?\\unix$HOME\\Library\\LaunchAgents\\evil.plist" || true
+          PREFIX="$DECANTER_HOME/Bottles/Smoke/prefix"
+          # Control: the same \\?\unix\ copy aimed inside the bottle must work, so the checks
+          # below fail because of the sandbox and not because of the command syntax.
+          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "copy C:\\windows\\win.ini \\\\?\\unix$PREFIX\\drive_c\\users\\Public\\control.ini" || true
+          [ -e "$PREFIX/drive_c/users/Public/control.ini" ] || { echo "::error::control copy failed, escape checks are not meaningful"; exit 1; }
+          fail=0
+          [ -e "$HOME/pwned.txt" ] && { echo "::error::Windows code wrote into the home folder"; fail=1; }
+          [ -e "$PREFIX/drive_c/users/Public/stolen.txt" ] && grep -q "top secret" "$PREFIX/drive_c/users/Public/stolen.txt" && { echo "::error::Windows code read a home-folder file"; fail=1; }
+          [ -e "$HOME/Library/LaunchAgents/evil.plist" ] && { echo "::error::Windows code installed a LaunchAgent"; fail=1; }
+          [ ! -e "$PREFIX/dosdevices/z:" ] || { echo "::error::drive Z: exists"; fail=1; }
+          exit $fail
+
+      - name: Stop Wine
+        if: always()
+        run: decanter kill Smoke || true
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wine-smoke-logs
+          path: ${{ github.workspace }}/.decanter-home/Logs
+          if-no-files-found: ignore
