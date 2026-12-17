@@ -33,6 +33,13 @@ jobs:
           swift build -c release --product decanter
           echo "$(swift build -c release --show-bin-path)" >> "$GITHUB_PATH"
 
+      - name: Show upstream Wine release assets (diagnostics)
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/Gcenx/macOS_Wine_builds/releases?per_page=40" \
+            | jq -r '.[] | "\(.tag_name) draft=\(.draft) prerelease=\(.prerelease)", (.assets[] | "    \(.name)  digest=\(.digest // "none")")' \
+            | head -120
+
       - name: Install a verified Wine runtime with Decanter
         run: |
           decanter runtimes available | tee available.txt
