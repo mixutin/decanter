@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   smoke:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 40
     env:
       DECANTER_HOME: ${{ github.workspace }}/.decanter-home
