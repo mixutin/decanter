@@ -11,6 +11,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write      # build provenance attestation
+  attestations: write
 
 jobs:
   release:
@@ -30,6 +32,10 @@ jobs:
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: ./scripts/package.sh
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'build/dist/Decanter-*'
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
