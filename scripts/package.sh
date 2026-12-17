@@ -35,6 +35,7 @@ else
   codesign --force -s - "$APP"
 fi
 codesign --verify --deep --strict "$APP"
+lipo -info "$APP/Contents/MacOS/Decanter"
 
 rm -rf "$DIST" && mkdir -p "$DIST"
 

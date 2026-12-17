@@ -40,10 +40,15 @@ if [[ ! "$BUILD_NUMBER" =~ ^[0-9.]+$ ]]; then
   BUILD_NUMBER=1
 fi
 
-echo "==> Building DecanterApp and decanter ($CONFIG)"
-swift build -c "$CONFIG" --product DecanterApp
-swift build -c "$CONFIG" --product decanter
-BIN_PATH="$(swift build -c "$CONFIG" --show-bin-path)"
+# Universal (Apple Silicon + Intel) by default. Set ARCHS="arm64" for a faster single-arch build.
+ARCHS="${ARCHS:-arm64 x86_64}"
+ARCH_FLAGS=()
+for a in $ARCHS; do ARCH_FLAGS+=(--arch "$a"); done
+
+echo "==> Building DecanterApp and decanter ($CONFIG, $ARCHS)"
+swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --product DecanterApp
+swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --product decanter
+BIN_PATH="$(swift build -c "$CONFIG" "${ARCH_FLAGS[@]}" --show-bin-path)"
 
 for f in "$BIN_PATH/DecanterApp" "$BIN_PATH/decanter"; do
   if [[ ! -x "$f" ]]; then
