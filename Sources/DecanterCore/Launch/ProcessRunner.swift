@@ -23,6 +23,7 @@ public final class ProcessRunner: @unchecked Sendable {
     /// Runs to completion; captures output; optionally tees output to `log`
     /// (appending to a file, creating it if needed). Does not throw on non-zero status.
     public func run(_ spec: ProcessSpec, log: URL? = nil) async throws -> ProcessResult {
+        ProcessRunner.traceIfVerbose(spec)
         let process = ProcessRunner.makeProcess(spec)
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -80,6 +81,7 @@ public final class ProcessRunner: @unchecked Sendable {
     /// that Decanter drains into the log, up to `maximumLogSize` bytes.
     @discardableResult
     public func spawn(_ spec: ProcessSpec, log: URL? = nil) throws -> Process {
+        ProcessRunner.traceIfVerbose(spec)
         let process = ProcessRunner.makeProcess(spec)
         process.standardInput = FileHandle.nullDevice
         if let log = log, inheritsLogDescriptor {
@@ -214,5 +216,31 @@ final class ProcessOutputCollector: @unchecked Sendable {
             log = nil
         }
         return result
+    }
+
+}
+
+extension ProcessRunner {
+    /// With DECANTER_VERBOSE=1, prints each command and its Wine-related environment to stderr,
+    /// for troubleshooting. Never prints other variables (they may hold secrets).
+    static func traceIfVerbose(_ spec: ProcessSpec,
+                               environment: [String: String] = ProcessInfo.processInfo.environment) {
+        guard environment["DECANTER_VERBOSE"] == "1" else { return }
+        FileHandle.standardError.write(Data(verboseTrace(spec).utf8))
+    }
+
+    static func verboseTrace(_ spec: ProcessSpec) -> String {
+        let shown = spec.environment
+            .filter { key, _ in
+                key == "PATH" || key == "HOME" || key == "TMPDIR"
+                    || ["WINE", "DYLD_", "MTL_", "DXVK_", "W_", "XDG_"].contains { key.hasPrefix($0) }
+            }
+            .sorted { $0.key < $1.key }
+            .map { "    \($0.key)=\($0.value)" }
+        var lines = ["+ \(spec.commandLine)"]
+        if let dir = spec.currentDirectory { lines.append("    (cwd \(dir.path))") }
+        lines += shown
+        lines.append("    (\(spec.environment.count) environment variables in total)")
+        return lines.joined(separator: "\n") + "\n"
     }
 }

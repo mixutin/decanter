@@ -108,13 +108,27 @@ jobs:
           echo "::group::Prefix layout"
           ls -la "$DECANTER_HOME/Bottles/Smoke/prefix" "$DECANTER_HOME/Bottles/Smoke/prefix/drive_c/windows/system32" 2>&1 | head -40
           echo "::endgroup::"
-          echo "::group::Same command without the macOS sandbox (sealed)"
           decanter kill Smoke || true
-          decanter bottles create Control --isolation sealed --no-init --yes
-          decanter bottles set Control dll.mscoree=d dll.mshtml=d
-          perl -e 'alarm shift; exec @ARGV' 600 decanter run Control 'C:\windows\system32\cmd.exe' --wait -- /c 'echo control-ok> C:\users\Public\c.txt'; echo "exit=$?"
-          cat "$DECANTER_HOME/Bottles/Control/prefix/drive_c/users/Public/c.txt" 2>&1
-          decanter kill Control || true
+          WINE_BIN=$(ls -d "$DECANTER_HOME"/Runtimes/*/*/Contents/Resources/wine/bin/wine 2>/dev/null | head -1)
+          t() { perl -e 'alarm shift; exec @ARGV' 300 "$@"; }
+          echo "::group::A. Plain Wine, no Decanter ($WINE_BIN)"
+          WINEPREFIX=/tmp/plain-pfx WINEDLLOVERRIDES="mscoree,mshtml=" t "$WINE_BIN" wineboot --init; echo "exit=$?"
+          ls /tmp/plain-pfx /tmp/plain-pfx/dosdevices 2>&1 | head
+          WINEPREFIX=/tmp/plain-pfx t "$WINE_BIN" cmd /c echo plain-ok; echo "exit=$?"
+          echo "::endgroup::"
+          for level in open sealed sandboxed; do
+            echo "::group::B. Decanter, isolation=$level (verbose)"
+            decanter bottles create "X-$level" --isolation "$level" --no-init --yes >/dev/null
+            decanter bottles set "X-$level" dll.mscoree=d dll.mshtml=d >/dev/null
+            DECANTER_VERBOSE=1 t decanter run "X-$level" 'C:\windows\system32\cmd.exe' --wait -- /c echo "$level-ok"; echo "exit=$?"
+            ls "$DECANTER_HOME/Bottles/X-$level/prefix" 2>&1 | head
+            decanter kill "X-$level" >/dev/null 2>&1 || true
+            echo "::endgroup::"
+          done
+          echo "::group::C. Sandboxed with loader debug"
+          decanter bottles set X-sandboxed "debug=err+all,+module,+loaddll" >/dev/null
+          rm -rf "$DECANTER_HOME/Bottles/X-sandboxed/prefix"
+          t decanter run X-sandboxed 'C:\windows\system32\cmd.exe' --wait -- /c echo dbg 2>&1 | grep -v "VK_\|^	" | head -60
           echo "::endgroup::"
 
       - name: Upload logs
