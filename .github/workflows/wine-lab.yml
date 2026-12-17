@@ -1,0 +1,66 @@
+name: Wine lab
+
+# Manual experiments for diagnosing Wine start-up on macOS runners. Not part of CI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS runner label
+        default: macos-15-intel
+
+jobs:
+  lab:
+    runs-on: ${{ github.event.inputs.runner }}
+    timeout-minutes: 45
+    env:
+      DECANTER_HOME: ${{ github.workspace }}/.decanter-home
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: softwareupdate --install-rosetta --agree-to-license || true
+      - name: Build CLI and install runtime
+        run: |
+          swift build -c release --product decanter
+          BIN="$(swift build -c release --show-bin-path)"
+          echo "$BIN" >> "$GITHUB_PATH"
+          "$BIN/decanter" runtimes install "$("$BIN/decanter" runtimes available | grep -oE 'wine-stable-[0-9][0-9._]*' | head -1)"
+      - name: Experiments
+        shell: bash {0}
+        run: |
+          WINE=$(ls -d "$DECANTER_HOME"/Runtimes/*/*/Contents/Resources/wine/bin/wine | head -1)
+          t() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          stamp() { echo "[$(date +%T)] $*"; }
+          sw_vers; uname -m; echo "WINE=$WINE"; "$WINE" --version
+
+          stamp "A1 plain wineboot --init (stock env, default WINEDEBUG)"
+          export WINEPREFIX="$HOME/lab-a"
+          WINEDLLOVERRIDES="mscoree,mshtml=" t 600 "$WINE" wineboot --init 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
+          ls "$WINEPREFIX" "$WINEPREFIX/dosdevices" 2>&1
+          stamp "A2 wineserver -w"; t 120 "$(dirname "$WINE")/wineserver" -w; stamp "exit=$?"
+          stamp "A3 plain cmd /c echo"
+          t 300 "$WINE" cmd /c echo plain-ok 2>&1 | grep -v "VK_\|^	" | tail -20; stamp "exit=${PIPESTATUS[0]}"
+          "$(dirname "$WINE")/wineserver" -k || true
+
+          stamp "B1 plain wine with Decanter's variables (MSYNC, DYLD, mscoree=d)"
+          export WINEPREFIX="$HOME/lab-b"
+          WINEMSYNC=1 WINEDLLOVERRIDES="mscoree=d;mshtml=d;winemenubuilder.exe=d" \
+            DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$(dirname "$WINE")")/lib:/usr/local/lib:/lib:/usr/lib" \
+            t 600 "$WINE" wineboot --init 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
+          ls "$WINEPREFIX" 2>&1
+          "$(dirname "$WINE")/wineserver" -k || true
+
+          stamp "B2 same, without WINEMSYNC"
+          export WINEPREFIX="$HOME/lab-b2"
+          WINEDLLOVERRIDES="mscoree=d;mshtml=d;winemenubuilder.exe=d" \
+            DYLD_FALLBACK_LIBRARY_PATH="$(dirname "$(dirname "$WINE")")/lib:/usr/local/lib:/lib:/usr/lib" \
+            t 600 "$WINE" wineboot --init 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
+          ls "$WINEPREFIX" 2>&1
+          "$(dirname "$WINE")/wineserver" -k || true
+
+          stamp "C Decanter open bottle, WINEDEBUG=err+all,warn+module"
+          decanter bottles create L --isolation open --no-init --yes >/dev/null
+          decanter bottles set L dll.mscoree=d dll.mshtml=d "debug=err+all,warn+module" >/dev/null
+          DECANTER_VERBOSE=1 t 600 decanter run L 'C:\windows\system32\cmd.exe' --wait -- /c echo decanter-ok 2>&1 | grep -v "VK_\|^	" | tail -40; stamp "exit=${PIPESTATUS[0]}"
+          for f in "$DECANTER_HOME"/Logs/*; do echo "--- $f"; grep -v "VK_\|^	" "$f" | tail -40; done
+          ps axo pid,etime,command | grep -i "wine\|\.exe" | grep -v grep
