@@ -1,133 +1,26 @@
-name: Wine smoke test
+name: Wine isolation check
 
-# End-to-end check on a real Mac: Decanter downloads and verifies a Wine build, creates a
-# sandboxed bottle, runs Windows programs in it, and Windows code tries to write to the Mac.
+# End-to-end check with real Wine: runs scripts/verify-isolation.sh, which runs Windows code in a
+# sandboxed bottle and checks it cannot reach the Mac.
+#
+# Manual only. Wine does not finish starting up on GitHub's hosted macOS runners (its
+# services.exe/explorer.exe boot never completes there, even with no Decanter involved), so run
+# this on a self-hosted runner with a logged-in GUI session, or run the script on your own Mac.
+# The macOS sandbox profile itself is tested on every push by the SandboxEnforcementTests in CI.
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
-
-concurrency:
-  group: wine-smoke-${{ github.ref }}
-  cancel-in-progress: true
+    inputs:
+      runner:
+        description: Runner label (a self-hosted Mac with a GUI session)
+        default: self-hosted
 
 jobs:
-  smoke:
-    runs-on: macos-15-intel
-    timeout-minutes: 40
+  verify:
+    runs-on: ${{ github.event.inputs.runner }}
+    timeout-minutes: 60
     env:
-      DECANTER_HOME: ${{ github.workspace }}/.decanter-home
-      GITHUB_TOKEN: ${{ github.token }}   # avoids the shared-runner anonymous API rate limit
-    defaults:
-      run:
-        shell: bash -euo pipefail {0}
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
-
-      - name: Rosetta 2 (Wine builds are x86_64)
-        run: softwareupdate --install-rosetta --agree-to-license || true
-
-      - name: Build the CLI
-        run: |
-          swift build -c release --product decanter
-          echo "$(swift build -c release --show-bin-path)" >> "$GITHUB_PATH"
-
-      - name: Install a verified Wine runtime with Decanter
-        run: |
-          decanter runtimes available | tee available.txt
-          RELEASE=$(grep -oE 'wine-stable-[0-9][0-9._]*' available.txt | head -1 || true)
-          [ -n "$RELEASE" ] || { echo "::error::no wine-stable release listed"; exit 1; }
-          echo "Installing $RELEASE"
-          decanter runtimes install "$RELEASE"
-          decanter runtimes
-
-      - name: Create a sandboxed bottle
-        run: |
-          # Turn off Wine's Mono/Gecko install prompts so nothing waits for a click.
-          decanter bottles create Smoke --no-init
-          decanter bottles set Smoke dll.mscoree=d dll.mshtml=d
-          decanter bottles info Smoke
-
-      - name: Run Windows code inside the sandbox
-        run: |
-          t() { perl -e 'alarm shift; exec @ARGV' 600 "$@"; }
-          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c 'echo hello-from-windows> C:\users\Public\smoke.txt'
-          PREFIX="$DECANTER_HOME/Bottles/Smoke/prefix"
-          cat "$PREFIX/drive_c/users/Public/smoke.txt"
-          grep -q hello-from-windows "$PREFIX/drive_c/users/Public/smoke.txt"
-          decanter bottles verify Smoke
-
-      - name: Windows code must not reach the Mac
-        run: |
-          t() { perl -e 'alarm shift; exec @ARGV' 300 "$@"; }
-          echo "top secret" > "$HOME/decanter-secret.txt"
-          # 1. Write into the home folder through Wine's \\?\unix\ path syntax (bypasses drive letters).
-          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "copy C:\\windows\\win.ini \\\\?\\unix$HOME\\pwned.txt" || true
-          # 2. Read a home-folder file into the bottle.
-          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "copy \\\\?\\unix$HOME\\decanter-secret.txt C:\\users\\Public\\stolen.txt" || true
-          # 3. Persist via a LaunchAgent.
-          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "mkdir \\\\?\\unix$HOME\\Library\\LaunchAgents & copy C:\\windows\\win.ini \\\\?\\unix$HOME\\Library\\LaunchAgents\\evil.plist" || true
-          PREFIX="$DECANTER_HOME/Bottles/Smoke/prefix"
-          # Control: the same \\?\unix\ copy aimed inside the bottle must work, so the checks
-          # below fail because of the sandbox and not because of the command syntax.
-          t decanter run Smoke 'C:\windows\system32\cmd.exe' --wait -- /c "copy C:\\windows\\win.ini \\\\?\\unix$PREFIX\\drive_c\\users\\Public\\control.ini" || true
-          [ -e "$PREFIX/drive_c/users/Public/control.ini" ] || { echo "::error::control copy failed, escape checks are not meaningful"; exit 1; }
-          fail=0
-          [ -e "$HOME/pwned.txt" ] && { echo "::error::Windows code wrote into the home folder"; fail=1; }
-          [ -e "$PREFIX/drive_c/users/Public/stolen.txt" ] && grep -q "top secret" "$PREFIX/drive_c/users/Public/stolen.txt" && { echo "::error::Windows code read a home-folder file"; fail=1; }
-          [ -e "$HOME/Library/LaunchAgents/evil.plist" ] && { echo "::error::Windows code installed a LaunchAgent"; fail=1; }
-          [ ! -e "$PREFIX/dosdevices/z:" ] || { echo "::error::drive Z: exists"; fail=1; }
-          exit $fail
-
-      - name: Stop Wine
-        if: always()
-        run: decanter kill Smoke || true
-
-      - name: Diagnostics on failure
-        if: failure()
-        shell: bash {0}
-        run: |
-          echo "::group::Sandbox profile"
-          cat "$DECANTER_HOME"/Sandbox/*.sb 2>/dev/null
-          echo "::endgroup::"
-          echo "::group::Sandbox denials (kernel log, last 30 min)"
-          log show --last 30m --style compact --predicate 'sender == "Sandbox" OR eventMessage CONTAINS "deny("' 2>/dev/null \
-            | grep -i "deny" | grep -vi "mdworker\|spotlight" | sed -E 's/^[0-9-]+ [0-9:.]+ //' | sort | uniq -c | sort -rn | head -80
-          echo "::endgroup::"
-          echo "::group::Decanter logs"
-          for f in "$DECANTER_HOME"/Logs/*; do echo "--- $f"; grep -v "VK_\|^	" "$f" | tail -60; done
-          echo "::endgroup::"
-          echo "::group::Prefix layout"
-          ls -la "$DECANTER_HOME/Bottles/Smoke/prefix" "$DECANTER_HOME/Bottles/Smoke/prefix/drive_c/windows/system32" 2>&1 | head -40
-          echo "::endgroup::"
-          decanter kill Smoke || true
-          WINE_BIN=$(ls -d "$DECANTER_HOME"/Runtimes/*/*/Contents/Resources/wine/bin/wine 2>/dev/null | head -1)
-          t() { perl -e 'alarm shift; exec @ARGV' 300 "$@"; }
-          echo "::group::A. Plain Wine, no Decanter ($WINE_BIN)"
-          WINEPREFIX=/tmp/plain-pfx WINEDLLOVERRIDES="mscoree,mshtml=" t "$WINE_BIN" wineboot --init; echo "exit=$?"
-          ls /tmp/plain-pfx /tmp/plain-pfx/dosdevices 2>&1 | head
-          WINEPREFIX=/tmp/plain-pfx t "$WINE_BIN" cmd /c echo plain-ok; echo "exit=$?"
-          echo "::endgroup::"
-          for level in open sealed sandboxed; do
-            echo "::group::B. Decanter, isolation=$level (verbose)"
-            decanter bottles create "X-$level" --isolation "$level" --no-init --yes >/dev/null
-            decanter bottles set "X-$level" dll.mscoree=d dll.mshtml=d >/dev/null
-            DECANTER_VERBOSE=1 t decanter run "X-$level" 'C:\windows\system32\cmd.exe' --wait -- /c echo "$level-ok"; echo "exit=$?"
-            ls "$DECANTER_HOME/Bottles/X-$level/prefix" 2>&1 | head
-            decanter kill "X-$level" >/dev/null 2>&1 || true
-            echo "::endgroup::"
-          done
-          echo "::group::C. Sandboxed with loader debug"
-          decanter bottles set X-sandboxed "debug=err+all,+module,+loaddll" >/dev/null
-          rm -rf "$DECANTER_HOME/Bottles/X-sandboxed/prefix"
-          t decanter run X-sandboxed 'C:\windows\system32\cmd.exe' --wait -- /c echo dbg 2>&1 | grep -v "VK_\|^	" | head -60
-          echo "::endgroup::"
-
-      - name: Upload logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: wine-smoke-logs
-          path: ${{ github.workspace }}/.decanter-home/Logs
-          if-no-files-found: ignore
+      - run: ./scripts/verify-isolation.sh
