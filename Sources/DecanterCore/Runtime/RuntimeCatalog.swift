@@ -49,6 +49,11 @@ public struct RuntimeCatalog: Sendable {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Decanter", forHTTPHeaderField: "User-Agent")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        // Anonymous GitHub API calls are limited to 60 an hour per IP address. A token raises
+        // that; it is only ever sent to api.github.com over HTTPS (releasesAPIURL is a constant).
+        if let token = RuntimeCatalog.gitHubToken(from: ProcessInfo.processInfo.environment) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         let session = box.session
 
         let body: Data = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
@@ -59,7 +64,8 @@ public struct RuntimeCatalog: Sendable {
                 }
                 if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                     continuation.resume(throwing: DecanterError.downloadFailed(
-                        "GitHub API returned HTTP \(http.statusCode)"))
+                        RuntimeCatalog.describeFailure(status: http.statusCode,
+                                                       remaining: http.value(forHTTPHeaderField: "X-RateLimit-Remaining"))))
                     return
                 }
                 guard let data = data else {
@@ -71,6 +77,28 @@ public struct RuntimeCatalog: Sendable {
             task.resume()
         }
         return try RuntimeCatalog.parseGitHubReleases(body)
+    }
+
+    /// GITHUB_TOKEN or GH_TOKEN from the environment, if set to something token-shaped.
+    static func gitHubToken(from environment: [String: String]) -> String? {
+        for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+            if let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty, raw.count <= 512,
+               raw.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".") }) {
+                return raw
+            }
+        }
+        return nil
+    }
+
+    static func describeFailure(status: Int, remaining: String?) -> String {
+        if (status == 403 || status == 429) && remaining == "0" {
+            return "GitHub's hourly limit for anonymous requests was reached. Try again later, or set GITHUB_TOKEN to a GitHub token (no scopes needed)."
+        }
+        if status == 403 || status == 429 {
+            return "GitHub refused the request (HTTP \(status)), probably rate limiting. Try again later, or set GITHUB_TOKEN."
+        }
+        return "GitHub API returned HTTP \(status)"
     }
 
     /// Pure parser used by fetchReleases (tested offline with fixture JSON).

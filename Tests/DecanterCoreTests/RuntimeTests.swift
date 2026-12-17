@@ -769,4 +769,16 @@ final class RuntimeTests: XCTestCase {
         XCTAssertEqual(releases.map { $0.id }, ["wine-devel-10.1"])
         XCTAssertTrue(releases.allSatisfy { $0.downloadURL.scheme == "https" })
     }
+
+    func testGitHubTokenFromEnvironment() {
+        XCTAssertNil(RuntimeCatalog.gitHubToken(from: [:]))
+        XCTAssertEqual(RuntimeCatalog.gitHubToken(from: ["GITHUB_TOKEN": " ghp_abc123 "]), "ghp_abc123")
+        XCTAssertEqual(RuntimeCatalog.gitHubToken(from: ["GH_TOKEN": "gho_x"]), "gho_x")
+        XCTAssertNil(RuntimeCatalog.gitHubToken(from: ["GITHUB_TOKEN": "bad\r\nX-Injected: 1"]))
+    }
+
+    func testRateLimitMessage() {
+        XCTAssertTrue(RuntimeCatalog.describeFailure(status: 403, remaining: "0").contains("GITHUB_TOKEN"))
+        XCTAssertEqual(RuntimeCatalog.describeFailure(status: 500, remaining: nil), "GitHub API returned HTTP 500")
+    }
 }
